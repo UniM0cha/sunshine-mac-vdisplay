@@ -1,0 +1,172 @@
+# sunshine-mac-vdisplay
+
+공식 Sunshine(macOS) 옆에서 도는 가상 디스플레이 도구입니다.
+Moonlight가 접속하면 클라이언트가 요청한 해상도와 주사율로 가상 디스플레이를 만들어 주 화면으로 삼고, 접속이 끝나면 지우고 원래 화면 구성으로 되돌립니다.
+접속해 있는 동안 실제 화면(내장 화면, 외부 모니터)에는 내용이 보이지 않게 합니다.
+
+Sunshine 자체는 고치지 않습니다. Sunshine의 앱 항목에 접속 전후 명령으로 이 도구를 연결합니다.
+
+이 도구는 애플의 비공개 API(`CGVirtualDisplay`, SkyLight의 `SLS*DisplayConfiguration`)를 씁니다. 애플이 문서로 보장하지 않는 기능이므로 macOS가 올라가면 동작하지 않을 수 있습니다.
+
+## 요구 사항
+
+- macOS. 시험한 환경은 Apple Silicon 맥북, macOS 27.3.1 하나입니다. 다른 버전에서는 확인하지 못했습니다.
+- Xcode Command Line Tools(`clang`, `make`).
+- 공식 [Sunshine](https://github.com/LizardByte/Sunshine) macOS 판. 화면 기록 권한을 받아 평소 화면이 송출되는 상태여야 합니다. 시험한 판은 v2026.914.233613입니다.
+- Moonlight 클라이언트.
+- sudo와 보안 설정(SIP, Gatekeeper) 변경은 필요 없습니다.
+
+## 지원 구성
+
+| 구성 | 상태 |
+| --- | --- |
+| 덮개를 연 맥북, 내장 화면만 | 2026-12-25에 실제 Moonlight 접속으로 확인했습니다(아래 "실제 접속 기록"). 내장 화면은 `black` 방식으로 가립니다. |
+| 덮개를 닫은 맥북(클램셸) + 외부 모니터 1대 | 2026-12-25에 이 구성에서 만들었고, 화면 전환과 캡처를 시험 프로그램으로 확인했습니다. 실제 Moonlight 접속은 이 구성에서 아직 확인하지 못했습니다. 외부 모니터는 `black` 방식으로 가립니다. `disable`을 요청해도 `black`으로 바뀝니다. |
+| 덮개를 연 맥북 + 외부 모니터 | 코드는 모든 실제 화면을 똑같이 다루지만 아직 시험하지 못했습니다. |
+
+클램셸 구성에서 주의할 점은 외부 모니터가 완전히 비활성화되면 macOS가 맥을 재운다는 것입니다(Clamshell Sleep). `black` 방식은 모니터를 켜 둔 채 검게만 하므로 여기에 해당하지 않습니다.
+
+### 실제 접속 기록
+
+2026-12-25에 Moonlight로 한 번 접속했을 때 Sunshine 로그와 이 도구의 로그에 남은 내용입니다. 맥북은 덮개가 열려 있었고 내장 화면만 있었습니다.
+
+- Moonlight가 2316x1512, 60Hz를 요청했고, `vdisplay up`이 2.2초 만에 끝났습니다. 가상 디스플레이가 2316x1512 60Hz로 주 화면이 됐습니다.
+- 내장 화면은 가상 디스플레이의 미러로 묶였고 `black` 방식으로 가려졌습니다.
+- Sunshine이 가상 디스플레이를 골라 HEVC로 송출을 시작했고, 20초 뒤 클라이언트가 끊을 때까지 오류나 "Hang detected" 기록이 없었습니다.
+- 클라이언트가 끊긴 뒤 10초가 지나 도구가 세션을 끝냈고, 2초 안에 내장 화면이 원래 해상도(1710x1112)의 주 화면으로 돌아왔습니다.
+- 접속 전후로 전원 로그에 잠자기 기록이 없었습니다.
+
+로그로 확인하지 못한 것은 내장 화면이 눈으로 보기에 검었는지, 120Hz 송출, 그리고 길게 접속했을 때의 동작입니다.
+
+## 동작 방식
+
+1. 상주 프로세스(`vdisplay daemon`)가 로그인할 때 떠서 가상 디스플레이를 하나 만들고, 평소에는 실제 화면의 미러로 묶어 숨겨 둡니다. 평소 화면 구성은 그대로입니다.
+2. Moonlight가 Sunshine의 "Virtual Display" 앱을 실행하면, Sunshine이 접속 전 명령 `vdisplay up`을 실행하고 끝날 때까지 기다립니다. 이때 환경변수 `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT`, `SUNSHINE_CLIENT_FPS`로 클라이언트 해상도와 주사율을 넘겨줍니다.
+3. `vdisplay up`은 상주 프로세스에 요청을 보냅니다. 상주 프로세스가 가상 디스플레이의 해상도를 바꾸고 주 화면으로 올린 뒤 실제 화면을 가립니다. 가려진 것이 확인되면 `vdisplay up`이 성공으로 끝나고, 아니면 실패로 끝나 Sunshine이 접속을 취소합니다.
+4. Sunshine(macOS)은 `output_name` 설정이 비어 있으면 주 화면을 송출하므로 가상 디스플레이를 송출합니다.
+5. 상주 프로세스는 Sunshine 로그(`~/.config/sunshine/sunshine.log`)의 `CLIENT CONNECTED`, `CLIENT DISCONNECTED` 줄을 읽습니다. 마지막 클라이언트가 끊기고 10초가 지나면 실제 화면을 되돌리고 가상 디스플레이를 다시 숨깁니다. Sunshine은 Moonlight에서 "앱 종료"를 눌렀을 때만 종료 명령(`vdisplay down`)을 실행하기 때문에 이 감시가 필요합니다.
+
+### 가상 디스플레이를 미리 만들어 두는 이유
+
+화면 캡처(AVCaptureScreenInput)를 한 번 시작한 프로세스는 그 뒤에 새로 생긴 디스플레이에서 프레임을 받지 못합니다(2026-12-25 시험: 3초 동안 0장). Sunshine은 시작할 때 캡처를 시작하므로, 접속할 때 가상 디스플레이를 새로 만들면 Moonlight에 "no video received from host"가 뜹니다. 미리 만들어 둔 디스플레이는 나중에 해상도를 바꾸고 주 화면으로 올려도 프레임이 정상으로 나옵니다(같은 시험: 3초 동안 177장).
+
+그래서 가상 디스플레이는 Sunshine보다 먼저 있어야 합니다. 상주 프로세스는 뜰 때 Sunshine이 자기보다 먼저 떠 있으면, 접속 중인 클라이언트가 없을 때 Sunshine을 한 번 다시 시작합니다. 다시 시작하는 대상은 같은 사용자 계정으로 떠 있는 `/Applications/Sunshine.app`뿐입니다. Sunshine을 다른 위치에 설치했다면 환경변수 `VDISPLAY_SUNSHINE_APP`에 그 경로를 주거나, 상주 프로세스를 띄운 뒤 Sunshine을 직접 다시 시작합니다.
+
+## 설치
+
+저장소를 받은 폴더에서 빌드하고 설치합니다.
+
+```bash
+make install
+```
+
+`~/.local/bin/vdisplay`에 설치됩니다. sudo는 필요 없습니다. 이어서 상주 프로세스를 로그인 때 뜨도록 등록합니다.
+
+```bash
+~/.local/bin/vdisplay install-agent
+```
+
+`~/Library/LaunchAgents/local.sunshine-vdisplay.plist`가 만들어지고 상주 프로세스가 바로 뜹니다.
+
+다음으로 Sunshine에 앱 항목을 추가합니다. `~/.config/sunshine/apps.json`을 먼저 복사해 두고, `apps` 배열에 아래 항목을 넣습니다. Sunshine 웹 화면(Applications)에서 같은 값으로 추가해도 됩니다. 파일을 직접 고쳤다면 Sunshine을 다시 시작해야 읽힙니다.
+
+명령 경로는 절대 경로여야 합니다. `/Users/<사용자 이름>` 자리에 자기 홈 폴더 경로를 넣습니다. 그림은 이 저장소의 `assets/virtual-display.png`를 `~/.config/sunshine/`에 복사해서 씁니다(없어도 동작합니다).
+
+```json
+{
+  "name": "Virtual Display",
+  "image-path": "/Users/<사용자 이름>/.config/sunshine/virtual-display.png",
+  "prep-cmd": [
+    {
+      "do": "/Users/<사용자 이름>/.local/bin/vdisplay up",
+      "undo": "/Users/<사용자 이름>/.local/bin/vdisplay down"
+    }
+  ],
+  "cmd": "/Users/<사용자 이름>/.local/bin/vdisplay wait",
+  "auto-detach": false,
+  "wait-all": false,
+  "exit-timeout": 5
+}
+```
+
+Moonlight의 앱 목록에서 "Virtual Display"를 고르면 가상 디스플레이로 접속합니다. 기존 "Desktop" 항목은 그대로 평소 화면을 송출합니다.
+
+## 명령
+
+| 명령 | 하는 일 |
+| --- | --- |
+| `vdisplay up` | 접속을 시작합니다. 해상도는 Sunshine 환경변수에서 읽거나 `--width 1920 --height 1080 --fps 60`으로 줍니다. |
+| `vdisplay wait` | 접속이 끝날 때까지 기다립니다. Sunshine 앱 항목의 `cmd`로 씁니다. |
+| `vdisplay down` | 접속을 끝내고 화면 구성을 되돌립니다. |
+| `vdisplay status` | 상주 프로세스와 접속 상태를 보여 줍니다. |
+| `vdisplay list` | 연결된 디스플레이 목록을 보여 줍니다. |
+| `vdisplay restore` | 비상 복구입니다. 접속을 끝내고, 꺼진 채 남은 실제 화면을 다시 켭니다. |
+| `vdisplay stop` | 상주 프로세스를 끕니다(등록돼 있으면 launchd가 다시 띄웁니다). |
+| `vdisplay install-agent`, `vdisplay uninstall-agent` | 로그인 때 상주 프로세스가 뜨도록 등록하거나 등록을 지웁니다. |
+
+`vdisplay up`의 선택 항목은 다음과 같습니다.
+
+| 항목 | 기본값 | 뜻 |
+| --- | --- | --- |
+| `--privacy black\|disable\|none` | `black` | 실제 화면을 가리는 방식입니다. 아래 표를 보세요. 환경변수 `VDISPLAY_PRIVACY`로도 정합니다. |
+| `--scale auto\|1\|2` | `auto` | 2는 HiDPI입니다(3840x2160 요청이면 1920x1080 크기로 보이고 픽셀은 3840x2160). auto는 가로 3000픽셀 이상일 때 2를 씁니다. |
+| `--grace 초` | 10 | 마지막 클라이언트가 끊긴 뒤 가상 디스플레이를 지우기까지 기다리는 시간입니다. |
+| `--connect-timeout 초` | 120 | 만든 뒤 이 시간 안에 아무도 접속하지 않으면 지웁니다. |
+| `--no-watch` | 꺼짐 | Sunshine 로그를 보지 않습니다. 손으로 시험할 때 씁니다. |
+
+로그는 `~/Library/Logs/sunshine-vdisplay.log`에 쌓입니다.
+
+## 실제 화면을 가리는 방식
+
+2026-12-25에 Apple Silicon 맥북, macOS 27.3.1, 덮개를 닫고 외부 모니터(4K, 120Hz) 1대를 연결한 상태에서 시험한 결과입니다.
+
+| 방식 | 하는 일 | 결과 |
+| --- | --- | --- |
+| `black` (기본값) | 실제 화면을 가상 디스플레이의 미러로 묶고, 실제 화면의 감마 표를 전부 0으로 만들어 검게 합니다. | 됩니다. 송출 화면에는 내용이 그대로 나옵니다. 도구가 강제로 죽어도 macOS가 미러와 감마를 저절로 되돌립니다. 백라이트는 켜져 있어서 어두운 방에서는 화면이 희미하게 빛납니다. |
+| `disable` | 비공개 함수 `SLSConfigureDisplayEnabled`로 실제 화면을 끕니다. | 됩니다. 도구가 강제로 죽으면 실제 화면이 꺼진 채 남는데, 함께 띄워 둔 감시 프로세스가 약 10초 안에 다시 켭니다(kill -9 시험으로 확인). 덮개가 닫혀 있으면 이 방식을 쓰지 않고 `black`으로 바꿉니다. |
+| `none` | 가상 디스플레이만 주 화면으로 삼고 실제 화면은 확장 화면으로 둡니다. | 됩니다. 가리지는 않습니다. |
+| macOS 화면 잠금 | 잠금 화면을 띄웁니다. | 쓸 수 없습니다. 송출 화면도 잠금 화면이 됩니다. |
+| 실제 화면만 검게 하고 미러로 묶지 않기 | 감마만 0으로 합니다. | 쓰지 않습니다. 실제 화면에 있던 창이 원격에서도 안 보이게 됩니다. |
+
+## 스스로 되살리는 장치
+
+- 가려진 상태를 확인한 뒤에만 `vdisplay up`이 성공으로 끝납니다. 가리지 못하면 실패로 끝나고 Sunshine이 접속을 취소합니다. 접속 중에도 1초마다 확인해서 풀려 있으면 다시 가리고, 5번 연속 실패하면 세션을 끝냅니다.
+- `black` 방식은 도구가 죽으면 macOS가 미러와 감마를 저절로 되돌립니다.
+- `disable` 방식은 감시 프로세스(`vdisplay guard`)가 상주 프로세스가 죽은 것을 알아채고 실제 화면을 다시 켭니다. 꺼진 실제 화면은 다른 디스플레이가 하나라도 있어야 다시 켤 수 있어서(없으면 오류 1001), 상주 프로세스를 다시 띄워 가상 디스플레이가 생긴 뒤에 켭니다. `vdisplay restore`도 같은 방법으로 되살립니다.
+- 덮개를 닫고 외부 모니터만 쓰는 상태에서 그 모니터를 끄면 macOS가 "덮개 닫힘, 화면 없음"으로 보고 맥을 재웁니다(전원 로그의 Clamshell Sleep). 그래서 덮개가 닫혀 있으면 `disable` 대신 `black`을 씁니다.
+- 접속해 있는 동안 도구가 화면 절전과 시스템 잠자기를 막고, 끝나면 풉니다. 시작할 때와 되돌릴 때 화면을 깨웁니다.
+- 접속이 없을 때는 상주 프로세스가 2초마다 가상 디스플레이가 숨겨져 있는지 확인합니다. 덮개를 열거나 케이블을 뽑아 화면 구성이 바뀌면서 가상 디스플레이가 별도 확장 화면으로 드러나면 다시 숨깁니다.
+
+## 알려진 한계
+
+- `CGVirtualDisplay`와 SkyLight 함수는 애플의 비공개 API입니다. macOS가 올라가면 동작하지 않을 수 있습니다.
+- 가상 디스플레이는 접속이 없을 때도 숨겨진 채로 계속 있습니다. 시스템 설정의 디스플레이 목록에는 "Sunshine Virtual Display"가 미러링 상태로 보입니다.
+- 상주 프로세스를 다시 띄우면 가상 디스플레이가 새로 만들어지므로 Sunshine도 한 번 다시 시작됩니다.
+- 화면이 절전으로 꺼져 있으면 화면 구성 변경이 10초씩 멈춥니다. 그래서 도구가 접속을 시작할 때 화면을 깨우고, 접속해 있는 동안 화면 절전을 막습니다.
+- 클램셸 구성에서 오래 접속했을 때의 잠자기 여부, 실제 화면이 하나도 없을 때(케이블이 빠진 클램셸)의 동작, 120Hz 송출은 아직 확인하지 못했습니다.
+- 끊은 뒤 10초 안에 다시 접속하면 Sunshine이 기존 세션을 이어 가므로 가상 디스플레이의 해상도가 바뀌지 않습니다.
+- Sunshine의 로그 문구가 바뀌면 접속 종료를 알아채지 못합니다. 그 경우에도 Moonlight의 "앱 종료"나 `vdisplay down`으로 지울 수 있습니다.
+
+## 되돌리기
+
+화면이 이상하게 남았을 때는 비상 복구 명령을 씁니다.
+
+```bash
+~/.local/bin/vdisplay restore
+```
+
+도구를 지울 때는 상주 프로세스 등록을 지우고(가상 디스플레이도 함께 사라집니다) 실행 파일을 지웁니다.
+
+```bash
+~/.local/bin/vdisplay uninstall-agent
+```
+
+```bash
+make uninstall
+```
+
+Sunshine 쪽은 `~/.config/sunshine/apps.json`에서 "Virtual Display" 항목을 지우고 Sunshine을 다시 시작합니다. 남는 파일은 `~/Library/Application Support/sunshine-vdisplay/`와 `~/Library/Logs/sunshine-vdisplay.log`이고, 지워도 됩니다.
+
+## 라이선스
+
+GPL-3.0입니다. 비공개 API 선언과 가상 디스플레이를 만드는 순서는 Lumen(GPL-3.0)에서 가져와 고쳤습니다. 자세한 내용은 [NOTICE.md](NOTICE.md)에 있습니다.
