@@ -95,11 +95,13 @@ Moonlight의 앱 목록에서 "Virtual Display"를 고르면 가상 디스플레
 
 태블릿처럼 해상도가 높은 클라이언트는 요청 해상도 그대로 띄우면 글씨가 작게 보입니다. 같은 항목을 이름과 `do` 명령만 바꿔 더 넣어 두면 접속할 때 Moonlight 앱 목록에서 배율을 고를 수 있습니다.
 
-| 항목 이름(예) | `do` 명령 | 2316x1512 요청일 때 작업 공간 |
-| --- | --- | --- |
-| Virtual Display | `vdisplay up` | 2316x1512 |
-| Virtual Display 1.5x | `vdisplay up --scale 1.5` | 1544x1008 |
-| Virtual Display 2x | `vdisplay up --scale 2` | 1158x756 |
+| 항목 이름(예) | `do` 명령 | `image-path`에 쓸 그림 | 2316x1512 요청일 때 작업 공간 |
+| --- | --- | --- | --- |
+| Virtual Display | `vdisplay up` | `virtual-display.png` | 2316x1512 |
+| Virtual Display 1.5x | `vdisplay up --scale 1.5` | `virtual-display-1.5x.png` | 1544x1008 |
+| Virtual Display 2x | `vdisplay up --scale 2` | `virtual-display-2x.png` | 1158x756 |
+
+그림 세 장은 이 저장소의 `assets/`에 있습니다(600x800 PNG). 배율이 그림 안에 적혀 있어서 앱 목록에서 제목을 읽지 않아도 구분됩니다. `~/.config/sunshine/`에 복사하고 항목마다 `image-path`를 절대 경로로 적습니다.
 
 2배는 픽셀이 요청 해상도와 1대1로 맞아 가장 선명합니다. 소수 배율은 더 큰 화면을 줄여 보내므로 조금 부드럽게 보이고, 맥이 그리는 픽셀 수가 늘어납니다.
 
