@@ -252,6 +252,21 @@ static NSDictionary<NSNumber *, NSNumber *> *sunshineProcesses(NSString **bundle
   return r;
 }
 
+// The one place that decides what a Sunshine log line means. Only a whole line
+// in Sunshine's own format counts: "[date time.ms]: Info: CLIENT CONNECTED".
+// Text that merely contains those words (for example a client-supplied name
+// echoed into another log line) is ignored. Returns +1, -1 or 0.
+static int sunshineLineEvent(NSString *line) {
+  static NSRegularExpression *re;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    re = [NSRegularExpression regularExpressionWithPattern:@"^\\[\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\]: Info: CLIENT (CONNECTED|DISCONNECTED)\\r?$" options:0 error:nil];
+  });
+  NSTextCheckingResult *m = [re firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
+  if (!m) return 0;
+  return [[line substringWithRange:[m rangeAtIndex:1]] isEqual:@"CONNECTED"] ? 1 : -1;
+}
+
 // YES only when the log can be read and shows no connected client. Anything
 // unreadable counts as "busy", so Sunshine is never restarted on a guess.
 static BOOL sunshineIdle(NSString *logFile) {
@@ -261,8 +276,9 @@ static BOOL sunshineIdle(NSString *logFile) {
   if (!text) return NO;
   int sessions = 0;
   for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
-    if ([line hasSuffix:@"Info: CLIENT CONNECTED"]) sessions++;
-    else if ([line hasSuffix:@"Info: CLIENT DISCONNECTED"] && sessions > 0) sessions--;
+    int ev = sunshineLineEvent(line);
+    if (ev > 0) sessions++;
+    else if (ev < 0 && sessions > 0) sessions--;
   }
   return sessions == 0;
 }
@@ -537,14 +553,20 @@ static void startSunshineWatch(int connectTimeout, int grace) {
       [h seekToFileOffset:offset];
       NSData *data = [h readDataToEndOfFile];
       [h closeFile];
-      offset += data.length;
-      NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+      // Consume whole lines only; a line still being written is read next time.
+      const char *bytes = data.bytes;
+      NSUInteger end = data.length;
+      while (end > 0 && bytes[end - 1] != '\n') end--;
+      offset += end;
+      NSData *whole = [data subdataWithRange:NSMakeRange(0, end)];
+      NSString *text = [[NSString alloc] initWithData:whole encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithData:whole encoding:NSISOLatin1StringEncoding] ?: @"";
       for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
-        if ([line containsString:@"CLIENT CONNECTED"]) {
+        int ev = sunshineLineEvent(line);
+        if (ev > 0) {
           sessions++;
           everConnected = YES;
           logmsg(@"sunshine: client connected (sessions=%d)", sessions);
-        } else if ([line containsString:@"CLIENT DISCONNECTED"]) {
+        } else if (ev < 0) {
           if (sessions > 0) sessions--;
           idleSince = [NSDate date];
           logmsg(@"sunshine: client disconnected (sessions=%d)", sessions);
