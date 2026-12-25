@@ -52,6 +52,20 @@ Sunshine 자체는 고치지 않습니다. Sunshine의 앱 항목에 접속 전�
 
 그래서 가상 디스플레이는 Sunshine보다 먼저 있어야 합니다. 상주 프로세스는 뜰 때 Sunshine이 자기보다 먼저 떠 있으면, 접속 중인 클라이언트가 없을 때 Sunshine을 한 번 다시 시작합니다. 다시 시작하는 대상은 같은 사용자 계정으로 떠 있는 `/Applications/Sunshine.app`뿐입니다. Sunshine을 다른 위치에 설치했다면 환경변수 `VDISPLAY_SUNSHINE_APP`에 그 경로를 주거나, 상주 프로세스를 띄운 뒤 Sunshine을 직접 다시 시작합니다.
 
+### 접속할 때만 가상 디스플레이를 만드는 방식(선택)
+
+Sunshine이 2026-11-11 이후 빌드(시험판 v2026.1224 이후)이면 화면 캡처에 ScreenCaptureKit을 쓰고, 송출을 시작할 때마다 디스플레이 목록을 새로 읽습니다. 이런 Sunshine에서는 가상 디스플레이를 미리 만들어 둘 필요가 없을 수 있습니다. 아래 명령으로 방식을 바꿉니다.
+
+```bash
+~/.local/bin/vdisplay mode on-demand
+```
+
+이 방식에서는 평소에 가상 디스플레이가 없고, `vdisplay up`이 가상 디스플레이를 만들며, 세션이 끝나면 지웁니다. 상주 프로세스가 Sunshine을 다시 시작하는 일도 없습니다. 기본 방식으로 돌아가려면 `vdisplay mode always`를 실행합니다. `vdisplay mode`만 실행하면 지금 방식을 보여 줍니다. 방식을 바꾸면 상주 프로세스가 다시 시작하므로 접속 중이 아닐 때 바꿉니다.
+
+정식판 v2026.914.233613처럼 AVFoundation으로 캡처하는 Sunshine에서는 이 방식이 동작하지 않으므로 명령이 거절합니다.
+
+2026-12-26에 시험판 v2026.1225.24740을 설치한 맥에서 이 방식의 화면 전환과 복귀를 Sunshine 로그를 흉내 낸 시험으로 확인했습니다. 실제 Moonlight 접속에서 시험판 Sunshine이 새로 만든 가상 디스플레이를 송출하는지는 아직 확인하지 못했습니다.
+
 ## 설치
 
 저장소를 받은 폴더에서 빌드하고 설치합니다.
@@ -133,6 +147,7 @@ Moonlight의 앱 목록에서 "Virtual Display"를 고르면 가상 디스플레
 | `vdisplay restore` | 비상 복구입니다. 접속을 끝내고, 꺼진 채 남은 실제 화면을 다시 켭니다. |
 | `vdisplay stop` | 상주 프로세스를 끕니다(등록돼 있으면 launchd가 다시 띄웁니다). |
 | `vdisplay setup` | 설치를 한 번에 합니다(위 "설치"). |
+| `vdisplay mode [always\|on-demand]` | 가상 디스플레이를 늘 숨겨 둘지(`always`, 기본값) 접속할 때만 만들지(`on-demand`) 정합니다. 인자가 없으면 지금 방식을 보여 줍니다. |
 | `vdisplay doctor` | 설치 상태를 점검하고 다음에 할 일을 알려 줍니다. 아무것도 바꾸지 않습니다. |
 | `vdisplay install-agent`, `vdisplay uninstall-agent` | 로그인 때 상주 프로세스가 뜨도록 등록하거나 등록을 지웁니다. |
 

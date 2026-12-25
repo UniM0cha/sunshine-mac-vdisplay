@@ -402,7 +402,22 @@ static IOPMAssertionID gNoDisplaySleep, gNoSystemSleep;
 static NSString *gSunshineLog;
 static NSMutableDictionary *gState;
 
+// On-demand mode: no display while idle; one is created when a session starts
+// and removed when it ends. Only works with a Sunshine that captures through
+// ScreenCaptureKit, which looks the display up again for every stream.
+static BOOL gOnDemand;
+static NSMutableSet<NSNumber *> *gOurIDs;  // every display ID this process created
+
+static NSString *modePath(void) {
+  return [stateDir() stringByAppendingPathComponent:@"mode"];
+}
+static BOOL onDemandConfigured(void) {
+  NSString *m = [NSString stringWithContentsOfFile:modePath() encoding:NSUTF8StringEncoding error:nil];
+  return [[m stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] isEqual:@"on-demand"];
+}
+
 static void publishState(void) {
+  gState[@"on_demand"] = @(gOnDemand);
   gState[@"pid"] = @(getpid());
   gState[@"pid_start"] = @(processStart(getpid()));
   gState[@"display_id"] = @(gVirtualID);
@@ -525,6 +540,59 @@ static BOOL privacyVerified(void) {
 
 // Idle layout: physical displays as they were, the virtual display tucked away
 // as a mirror of the main physical display.
+static BOOL createDisplay(void) {
+  CGVirtualDisplayDescriptor *desc = [[CGVirtualDisplayDescriptor alloc] init];
+  desc.name = @"Sunshine Virtual Display";
+  desc.vendorID = kVendorID;
+  desc.productID = kProductID;
+  desc.serialNum = kSerial;
+  desc.maxPixelsWide = 7680;
+  desc.maxPixelsHigh = 4320;
+  // Fixed physical size; WindowServer rejects implausible dimensions.
+  desc.sizeInMillimeters = CGSizeMake(597, 336);
+  desc.whitePoint = CGPointMake(0.3127, 0.3290);
+  desc.redPrimary = CGPointMake(0.64, 0.33);
+  desc.greenPrimary = CGPointMake(0.30, 0.60);
+  desc.bluePrimary = CGPointMake(0.15, 0.06);
+  [desc setDispatchQueue:dispatch_get_main_queue()];
+  desc.terminationHandler = ^(id a, id b) {
+    logmsg(@"virtual display terminated by the system");
+  };
+  gDisplay = [[CGVirtualDisplay alloc] initWithDescriptor:desc];
+  gDescriptor = desc;
+  if (!gDisplay || !applySettings(1920, 1080, 60, 1) || gDisplay.displayID == 0) {
+    logmsg(@"failed to create the virtual display");
+    gDisplay = nil;
+    gDescriptor = nil;
+    return NO;
+  }
+  gVirtualID = gDisplay.displayID;
+
+  // Make sure WindowServer lists it (Lumen does this explicitly).
+  CGDisplayConfigRef c = NULL;
+  if (SLSBeginDisplayConfiguration(&c) == kCGErrorSuccess && c) {
+    SLSConfigureDisplayEnabled(c, gVirtualID, true);
+    SLSCompleteDisplayConfiguration(c, kCGConfigureForAppOnly, 0);
+  }
+  for (int i = 0; i < 30 && !CGDisplayIsOnline(gVirtualID); i++) usleep(100000);
+  usleep(500000);
+  gCreated = [[NSDate date] timeIntervalSince1970];
+  if (!gOurIDs) gOurIDs = [NSMutableSet set];
+  [gOurIDs addObject:@(gVirtualID)];
+  logmsg(@"virtual display created: id=%u", gVirtualID);
+  return YES;
+}
+
+static void destroyDisplay(void) {
+  CGDirectDisplayID old = gVirtualID;
+  gDisplay = nil;
+  gDescriptor = nil;
+  for (int i = 0; i < 30 && old && CGDisplayIsOnline(old); i++) usleep(100000);
+  gVirtualID = 0;
+  gCreated = 0;
+  logmsg(@"virtual display removed: id=%u", old);
+}
+
 static void parkLayout(void) {
   CGDisplayConfigRef c = NULL;
   if (SLSBeginDisplayConfiguration(&c) == kCGErrorSuccess && c) {
@@ -558,7 +626,7 @@ static void parkLayout(void) {
   CGDisplayRestoreColorSyncSettings();
   usleep(300000);
   phys = currentPhysical();
-  if (phys.count) {
+  if (phys.count && gVirtualID) {
     CGDirectDisplayID home = CGMainDisplayID();
     if (home == gVirtualID || isOurVirtual(home)) home = phys.firstObject.unsignedIntValue;
     // Joining a mirror set can make macOS pick another scaled mode for the
@@ -596,6 +664,11 @@ static void endSession(NSString *why) {
   if (gWatchTimer) dispatch_source_cancel(gWatchTimer);
   gVerifyTimer = gWatchTimer = nil;
   parkLayout();
+  if (gOnDemand) {
+    destroyDisplay();
+    usleep(500000);
+    wakeDisplays();
+  }
   if (gNoDisplaySleep) IOPMAssertionRelease(gNoDisplaySleep);
   if (gNoSystemSleep) IOPMAssertionRelease(gNoSystemSleep);
   gNoDisplaySleep = gNoSystemSleep = 0;
@@ -678,6 +751,12 @@ static void startSession(NSDictionary *req) {
   if (gActive) endSession(@"replaced by a new session");
 
   wakeDisplays();
+  if (!gDisplay && !createDisplay()) {
+    gState[@"session"] = sid;
+    gState[@"error"] = @"could not create the virtual display";
+    publishState();
+    return;
+  }
   IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleDisplaySleep, kIOPMAssertionLevelOn, CFSTR("sunshine-vdisplay session"), &gNoDisplaySleep);
   IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleSystemSleep, kIOPMAssertionLevelOn, CFSTR("sunshine-vdisplay session"), &gNoSystemSleep);
   for (int i = 0; i < 50 && CGDisplayIsAsleep(CGMainDisplayID()); i++) usleep(100000);
@@ -791,7 +870,8 @@ static void startSession(NSDictionary *req) {
 }
 
 static void reconfigCallback(CGDirectDisplayID d, CGDisplayChangeSummaryFlags flags, void *info) {
-  if (d == gVirtualID || isOurVirtual(d) || !(flags & (kCGDisplayAddFlag | kCGDisplayRemoveFlag))) return;
+  // A display we removed no longer reports our vendor ID, so remember the IDs.
+  if (d == gVirtualID || isOurVirtual(d) || [gOurIDs containsObject:@(d)] || !(flags & (kCGDisplayAddFlag | kCGDisplayRemoveFlag))) return;
   if (gReapplyScheduled) return;
   gReapplyScheduled = YES;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -826,7 +906,7 @@ static void restartSunshineIfStale(void) {
   if (!procs.count) return;
   double newest = 0;
   for (NSNumber *t in procs.allValues) newest = MAX(newest, t.doubleValue);
-  if (newest > gCreated) return;
+  if (gOnDemand || newest > gCreated) return;
   // Two independent signs are needed before Sunshine is restarted: its log
   // (the file it really writes) shows no connected client, and its serverinfo
   // page says no app is running. No answer is retried a few times before the
@@ -882,41 +962,9 @@ static int cmdDaemon(NSString *sunshineLog) {
   for (int i = 0; i < 50 && CGDisplayIsAsleep(CGMainDisplayID()); i++) usleep(100000);
   logDisplays(@"daemon start, displays:");
 
-  CGVirtualDisplayDescriptor *desc = [[CGVirtualDisplayDescriptor alloc] init];
-  desc.name = @"Sunshine Virtual Display";
-  desc.vendorID = kVendorID;
-  desc.productID = kProductID;
-  desc.serialNum = kSerial;
-  desc.maxPixelsWide = 7680;
-  desc.maxPixelsHigh = 4320;
-  // Fixed physical size; WindowServer rejects implausible dimensions.
-  desc.sizeInMillimeters = CGSizeMake(597, 336);
-  desc.whitePoint = CGPointMake(0.3127, 0.3290);
-  desc.redPrimary = CGPointMake(0.64, 0.33);
-  desc.greenPrimary = CGPointMake(0.30, 0.60);
-  desc.bluePrimary = CGPointMake(0.15, 0.06);
-  [desc setDispatchQueue:dispatch_get_main_queue()];
-  desc.terminationHandler = ^(id a, id b) {
-    logmsg(@"virtual display terminated by the system");
-  };
-  gDisplay = [[CGVirtualDisplay alloc] initWithDescriptor:desc];
-  gDescriptor = desc;
-  if (!gDisplay || !applySettings(1920, 1080, 60, 1) || gDisplay.displayID == 0) {
-    logmsg(@"failed to create the virtual display");
-    return 1;
-  }
-  gVirtualID = gDisplay.displayID;
-
-  // Make sure WindowServer lists it (Lumen does this explicitly).
-  CGDisplayConfigRef c = NULL;
-  if (SLSBeginDisplayConfiguration(&c) == kCGErrorSuccess && c) {
-    SLSConfigureDisplayEnabled(c, gVirtualID, true);
-    SLSCompleteDisplayConfiguration(c, kCGConfigureForAppOnly, 0);
-  }
-  for (int i = 0; i < 30 && !CGDisplayIsOnline(gVirtualID); i++) usleep(100000);
-  usleep(500000);
-  gCreated = [[NSDate date] timeIntervalSince1970];
-  logmsg(@"virtual display created: id=%u", gVirtualID);
+  gOnDemand = onDemandConfigured();
+  if (gOnDemand) logmsg(@"on-demand mode: the virtual display is created when a session starts");
+  else if (!createDisplay()) return 1;
 
   parkLayout();  // also re-enables physical displays an earlier run left disabled
   usleep(500000);
@@ -960,7 +1008,7 @@ static int cmdDaemon(NSString *sunshineLog) {
   dispatch_source_set_timer(idle, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 5);
   __block int tick = 0;
   dispatch_source_set_event_handler(idle, ^{
-    if (gActive || gReapplyScheduled || CGDisplayIsAsleep(CGMainDisplayID())) return;
+    if (gActive || !gVirtualID || gReapplyScheduled || CGDisplayIsAsleep(CGMainDisplayID())) return;
     BOOL loose = currentPhysical().count && CGDisplayMirrorsDisplay(gVirtualID) == kCGNullDirectDisplay;
     // What this process believes about the displays can be out of date. Every
     // 30 s ask a fresh process, which always gets the current arrangement.
@@ -1117,6 +1165,10 @@ static int cmdStatus(void) {
     printf("daemon not running\n");
     return 1;
   }
+  if (![s[@"active"] boolValue] && [s[@"on_demand"] boolValue]) {
+    printf("daemon pid=%d on-demand, no display (no session)\n", pid);
+    return 0;
+  }
   if (![s[@"active"] boolValue]) {
     printf("daemon pid=%d display_id=%u parked (no session)\n", pid, [s[@"display_id"] unsignedIntValue]);
     return 0;
@@ -1176,6 +1228,40 @@ static int cmdGuard(pid_t pid, NSString *sunshineLog) {
     sleep(2);
   }
   if (physicalMissing()) logmsg(@"guard: could not bring the physical display back; run 'vdisplay restore'");
+  return 0;
+}
+
+static NSString *agentPath(void);
+
+// "always" keeps a hidden display around (works with every Sunshine);
+// "on-demand" creates it per session (needs a ScreenCaptureKit Sunshine).
+static int cmdMode(NSString *want, BOOL force) {
+  if (!want) {
+    printf("%s\n", onDemandConfigured() ? "on-demand" : "always");
+    return 0;
+  }
+  if (![want isEqual:@"always"] && ![want isEqual:@"on-demand"]) return 2;
+  if (sessionActive()) {
+    fprintf(stderr, "vdisplay: a session is active; change the mode after it ends\n");
+    return 1;
+  }
+  if ([want isEqual:@"on-demand"] && !force) {
+    NSString *v = [NSDictionary dictionaryWithContentsOfFile:[sunshineApp() stringByAppendingPathComponent:@"Contents/Info.plist"]][@"CFBundleShortVersionString"];
+    NSArray<NSString *> *parts = [v componentsSeparatedByString:@"."];
+    long stamp = parts.count >= 2 ? parts[0].integerValue * 10000 + parts[1].integerValue : 0;
+    if (stamp < 20261111) {
+      fprintf(stderr, "vdisplay: Sunshine %s captures with AVFoundation and cannot show a display created after it started.\n"
+                      "on-demand needs a Sunshine build from 2026-11-11 or later (ScreenCaptureKit). Use --force to set it anyway.\n", v.UTF8String ?: "(not found)");
+      return 1;
+    }
+  }
+  [[NSFileManager defaultManager] createDirectoryAtPath:stateDir() withIntermediateDirectories:YES attributes:nil error:nil];
+  [want writeToFile:modePath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  BOOL agent = [[NSFileManager defaultManager] fileExistsAtPath:agentPath()];
+  cmdStop();
+  for (int i = 0; i < 100 && !daemonPid(); i++) usleep(100000);
+  if (!daemonPid() && !agent) ensureDaemon(defaultSunshineLog(), NULL);
+  printf("mode: %s\n", want.UTF8String);
   return 0;
 }
 
@@ -1522,6 +1608,7 @@ static void usage(void) {
           "                   [--no-watch] [--grace SEC] [--connect-timeout SEC] [--sunshine-log PATH]\n"
           "       vdisplay wait | down | status | list | restore | stop\n"
           "       vdisplay setup | doctor\n"
+          "       vdisplay mode [always|on-demand [--force]]\n"
           "       vdisplay install-agent | uninstall-agent\n"
           "W, H and F default to SUNSHINE_CLIENT_WIDTH, SUNSHINE_CLIENT_HEIGHT and SUNSHINE_CLIENT_FPS.\n"
           "--scale takes a magnification from 1 to 3; a fraction such as 1.5 renders a W/1.5 x H/1.5 workspace at 2x pixels.\n"
@@ -1547,7 +1634,7 @@ int main(int argc, const char *argv[]) {
     BOOL watch = YES;
     NSString *sunshineLog = defaultSunshineLog();
 
-    int first = [cmd isEqual:@"guard"] ? 3 : [cmd isEqual:@"setmode"] ? argc : 2;
+    int first = [cmd isEqual:@"guard"] ? 3 : ([cmd isEqual:@"setmode"] || [cmd isEqual:@"mode"]) ? argc : 2;
     for (int i = first; i < argc; i++) {
       NSString *a = @(argv[i]);
       NSString *v = (i + 1 < argc) ? @(argv[i + 1]) : nil;
@@ -1582,6 +1669,11 @@ int main(int argc, const char *argv[]) {
     if ([cmd isEqual:@"parked-check"]) return cmdParkedCheck();
     if ([cmd isEqual:@"list"]) return cmdList();
     if ([cmd isEqual:@"restore"]) return cmdRestore(sunshineLog);
+    if ([cmd isEqual:@"mode"]) {
+      int rc = cmdMode(argc > 2 ? @(argv[2]) : nil, argc > 3 && !strcmp(argv[3], "--force"));
+      if (rc == 2) usage();
+      return rc;
+    }
     if ([cmd isEqual:@"setup"]) return cmdSetup();
     if ([cmd isEqual:@"doctor"]) return cmdDoctor() ? 1 : 0;
     if ([cmd isEqual:@"install-agent"]) return cmdInstallAgent();
