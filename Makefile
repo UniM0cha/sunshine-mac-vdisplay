@@ -12,9 +12,12 @@ install: $(BIN)
 	mkdir -p $(PREFIX)/bin
 	rm -f $(PREFIX)/bin/vdisplay
 	cp $(BIN) $(PREFIX)/bin/vdisplay
+	mkdir -p $(PREFIX)/share/sunshine-vdisplay
+	cp assets/*.png $(PREFIX)/share/sunshine-vdisplay/
 
 uninstall:
 	rm -f $(PREFIX)/bin/vdisplay
+	rm -rf $(PREFIX)/share/sunshine-vdisplay
 
 clean:
 	rm -rf build

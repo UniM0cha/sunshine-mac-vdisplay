@@ -252,6 +252,79 @@ static NSDictionary<NSNumber *, NSNumber *> *sunshineProcesses(NSString **bundle
   return r;
 }
 
+// The only Sunshine this tool ever starts or restarts.
+static NSString *sunshineApp(void) {
+  return [[[NSProcessInfo processInfo] environment][@"VDISPLAY_SUNSHINE_APP"] ?: @"/Applications/Sunshine.app" stringByStandardizingPath];
+}
+
+static NSString *defaultSunshineLog(void) {
+  return [NSHomeDirectory() stringByAppendingPathComponent:@".config/sunshine/sunshine.log"];
+}
+
+// Every start of the Sunshine binary (even "Sunshine --version") renames
+// sunshine.log to sunshine.log.1 and begins a new file, while a Sunshine that
+// is already running keeps writing to the renamed one. So the default path is
+// only a hint: the log that counts is the file the running Sunshine has open.
+// A path given explicitly (--sunshine-log) is used as it is.
+static NSString *liveSunshineLog(NSString *configured) {
+  if (![configured isEqual:defaultSunshineLog()]) return configured;
+  NSString *dir = [[configured stringByDeletingLastPathComponent] stringByResolvingSymlinksInPath];
+  NSDictionary<NSNumber *, NSNumber *> *procs = sunshineProcesses(NULL);
+  NSString *found = nil;
+  double newest = 0;
+  for (NSNumber *p in procs) {
+    int size = proc_pidinfo(p.intValue, PROC_PIDLISTFDS, 0, NULL, 0);
+    if (size <= 0) continue;
+    struct proc_fdinfo *fds = malloc(size);
+    size = proc_pidinfo(p.intValue, PROC_PIDLISTFDS, 0, fds, size);
+    for (int i = 0; i < size / (int) sizeof(struct proc_fdinfo); i++) {
+      if (fds[i].proc_fdtype != PROX_FDTYPE_VNODE) continue;
+      struct vnode_fdinfowithpath v;
+      if (proc_pidfdinfo(p.intValue, fds[i].proc_fd, PROC_PIDFDVNODEPATHINFO, &v, sizeof(v)) != sizeof(v)) continue;
+      NSString *path = @(v.pvip.vip_path);
+      if (![path.lastPathComponent hasPrefix:@"sunshine.log"]) continue;
+      if (![[[path stringByDeletingLastPathComponent] stringByResolvingSymlinksInPath] isEqual:dir]) continue;
+      if (procs[p].doubleValue >= newest) {
+        newest = procs[p].doubleValue;
+        found = path;
+      }
+    }
+    free(fds);
+  }
+  return found ?: configured;
+}
+
+// Sunshine's own answer to "is anything running?", from its unauthenticated
+// serverinfo page. 1 = free, 0 = busy (an app is running, with or without a
+// client), -1 = no answer.
+static int sunshineServerState(void) {
+  int port = [[[NSProcessInfo processInfo] environment][@"VDISPLAY_SUNSHINE_PORT"] intValue];
+  if (!port) {
+    NSString *conf = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@".config/sunshine/sunshine.conf"] encoding:NSUTF8StringEncoding error:nil];
+    for (NSString *line in [conf componentsSeparatedByString:@"\n"]) {
+      NSArray<NSString *> *kv = [line componentsSeparatedByString:@"="];
+      if (kv.count == 2 && [[kv[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] isEqual:@"port"]) port = kv[1].intValue;
+    }
+  }
+  if (port <= 0 || port > 65535) port = 47989;
+  NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+  cfg.timeoutIntervalForRequest = 3;
+  cfg.timeoutIntervalForResource = 4;
+  NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+  dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+  __block int state = -1;
+  NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/serverinfo", port]];
+  [[session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    NSString *body = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    if ([body containsString:@"<state>SUNSHINE_SERVER_FREE</state>"]) state = 1;
+    else if ([body containsString:@"<state>"]) state = 0;
+    dispatch_semaphore_signal(sem);
+  }] resume];
+  dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+  [session invalidateAndCancel];
+  return state;
+}
+
 // The one place that decides what a Sunshine log line means. Only a whole line
 // in Sunshine's own format counts: "[date time.ms]: Info: CLIENT CONNECTED".
 // Text that merely contains those words (for example a client-supplied name
@@ -270,7 +343,7 @@ static int sunshineLineEvent(NSString *line) {
 // YES only when the log can be read and shows no connected client. Anything
 // unreadable counts as "busy", so Sunshine is never restarted on a guess.
 static BOOL sunshineIdle(NSString *logFile) {
-  NSData *data = [NSData dataWithContentsOfFile:logFile];
+  NSData *data = [NSData dataWithContentsOfFile:liveSunshineLog(logFile)];
   if (!data) return NO;
   NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
   if (!text) return NO;
@@ -536,18 +609,31 @@ static void endSession(NSString *why) {
 // (Sunshine runs the undo command only on "Quit").
 static void startSunshineWatch(int connectTimeout, int grace) {
   NSFileManager *fm = [NSFileManager defaultManager];
-  NSString *path = gSunshineLog;
-  __block unsigned long long offset = [[fm attributesOfItemAtPath:path error:nil] fileSize];
+  NSString *configured = gSunshineLog;
+  NSDictionary *first = [fm attributesOfItemAtPath:liveSunshineLog(configured) error:nil];
+  __block unsigned long long offset = first.fileSize;
+  __block unsigned long long inode = first.fileSystemFileNumber;
   __block int sessions = 0;
   __block BOOL everConnected = NO;
   __block NSDate *idleSince = [NSDate date];
-  logmsg(@"watching %@ from offset %llu (connect timeout %ds, grace %ds)", path, offset, connectTimeout, grace);
+  logmsg(@"watching %@ from offset %llu (connect timeout %ds, grace %ds)", liveSunshineLog(configured), offset, connectTimeout, grace);
 
   dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
   dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
   dispatch_source_set_event_handler(t, ^{
-    unsigned long long size = [[fm attributesOfItemAtPath:path error:nil] fileSize];
-    if (size < offset) offset = 0;  // rotated or truncated
+    // Follow the file, not the name: a rename (log rotation) keeps the inode
+    // and the offset; a different inode is a new Sunshine process.
+    NSString *path = liveSunshineLog(configured);
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    unsigned long long size = attrs.fileSize;
+    if (attrs && attrs.fileSystemFileNumber != inode) {
+      logmsg(@"sunshine log is now %@ (a new file); its clients are gone", path);
+      inode = attrs.fileSystemFileNumber;
+      offset = 0;
+      if (sessions > 0) idleSince = [NSDate date];
+      sessions = 0;
+    }
+    if (size < offset) offset = 0;  // truncated
     if (size > offset) {
       NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
       [h seekToFileOffset:offset];
@@ -716,6 +802,21 @@ static void reconfigCallback(CGDirectDisplayID d, CGDisplayChangeSummaryFlags fl
   });
 }
 
+// Stops every Sunshine process of this user and opens the app again. Callers
+// check first that nobody is connected.
+static void relaunchSunshine(void) {
+  for (NSNumber *p in sunshineProcesses(NULL)) kill(p.intValue, SIGTERM);
+  for (int i = 0; i < 50 && sunshineProcesses(NULL).count; i++) usleep(100000);
+  for (NSNumber *p in sunshineProcesses(NULL)) kill(p.intValue, SIGKILL);
+  usleep(500000);
+  NSTask *task = [[NSTask alloc] init];
+  task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
+  task.arguments = @[@"-g", @"-a", sunshineApp()];
+  NSError *err = nil;
+  [task launchAndReturnError:&err];
+  logmsg(@"relaunched %@%@", sunshineApp(), err ? [NSString stringWithFormat:@" (error: %@)", err] : @"");
+}
+
 // Sunshine cannot capture a display that appeared after it started capturing,
 // so a Sunshine older than our display has to be restarted once (only while no
 // client is connected).
@@ -726,31 +827,35 @@ static void restartSunshineIfStale(void) {
   double newest = 0;
   for (NSNumber *t in procs.allValues) newest = MAX(newest, t.doubleValue);
   if (newest > gCreated) return;
-  if (gActive || !sunshineIdle(gSunshineLog)) {
-    logmsg(@"Sunshine predates the virtual display but a client is connected; will retry the restart in 30s");
+  // Two independent signs are needed before Sunshine is restarted: its log
+  // (the file it really writes) shows no connected client, and its serverinfo
+  // page says no app is running. No answer is retried a few times before the
+  // log alone decides, because a Sunshine that does not answer may be hung.
+  static int unanswered;
+  NSString *why = nil;
+  if (gActive) why = @"a session is active";
+  else if (!sunshineIdle(gSunshineLog)) why = @"its log shows a connected client";
+  else {
+    int state = sunshineServerState();
+    if (state == 0) why = @"it reports a running app";
+    else if (state < 0 && ++unanswered <= 3) why = @"it does not answer on its serverinfo port";
+  }
+  if (why) {
+    logmsg(@"Sunshine predates the virtual display but %@; will retry the restart in 30s", why);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
       restartSunshineIfStale();
     });
     return;
   }
+  unanswered = 0;
   // Only ever relaunch the app at the expected location, never a path taken
   // from whatever process happens to match.
-  NSString *expected = [[[NSProcessInfo processInfo] environment][@"VDISPLAY_SUNSHINE_APP"] ?: @"/Applications/Sunshine.app" stringByStandardizingPath];
-  if (![[bundle stringByStandardizingPath] isEqual:expected]) {
-    logmsg(@"Sunshine predates the virtual display but runs from %@, not %@; not restarting it. Restart Sunshine yourself.", bundle, expected);
+  if (![[bundle stringByStandardizingPath] isEqual:sunshineApp()]) {
+    logmsg(@"Sunshine predates the virtual display but runs from %@, not %@; not restarting it. Restart Sunshine yourself.", bundle, sunshineApp());
     return;
   }
   logmsg(@"Sunshine (pids %@) started before the virtual display existed and cannot capture it; restarting Sunshine", procs.allKeys);
-  for (NSNumber *p in procs) kill(p.intValue, SIGTERM);
-  for (int i = 0; i < 50 && sunshineProcesses(NULL).count; i++) usleep(100000);
-  for (NSNumber *p in sunshineProcesses(NULL)) kill(p.intValue, SIGKILL);
-  usleep(500000);
-  NSTask *task = [[NSTask alloc] init];
-  task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
-  task.arguments = @[@"-g", @"-a", bundle];
-  NSError *err = nil;
-  [task launchAndReturnError:&err];
-  logmsg(@"relaunched %@%@", bundle, err ? [NSString stringWithFormat:@" (error: %@)", err] : @"");
+  relaunchSunshine();
 }
 
 static int cmdDaemon(NSString *sunshineLog) {
@@ -853,9 +958,14 @@ static int cmdDaemon(NSString *sunshineLog) {
   // display (where the pointer and windows could wander), park it again.
   dispatch_source_t idle = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
   dispatch_source_set_timer(idle, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 5);
+  __block int tick = 0;
   dispatch_source_set_event_handler(idle, ^{
     if (gActive || gReapplyScheduled || CGDisplayIsAsleep(CGMainDisplayID())) return;
-    if (currentPhysical().count && CGDisplayMirrorsDisplay(gVirtualID) == kCGNullDirectDisplay) {
+    BOOL loose = currentPhysical().count && CGDisplayMirrorsDisplay(gVirtualID) == kCGNullDirectDisplay;
+    // What this process believes about the displays can be out of date. Every
+    // 30 s ask a fresh process, which always gets the current arrangement.
+    if (!loose && ++tick % 15 == 0) loose = runTool(selfPath(), @[@"parked-check"]) == 3;
+    if (loose) {
       logmsg(@"idle: the virtual display is no longer parked; parking it again");
       parkLayout();
       logDisplays(@"parked, displays:");
@@ -868,8 +978,31 @@ static int cmdDaemon(NSString *sunshineLog) {
     restartSunshineIfStale();
   });
 
-  CFRunLoopRun();
+  // The AppKit event loop, not a bare CFRunLoop: display reconfiguration
+  // callbacks are only delivered while it runs. With CFRunLoopRun() a lid or
+  // cable change went unnoticed and the virtual display could be left as a
+  // visible extended display.
+  [NSApp run];
   return 0;
+}
+
+// Exit 3 when our virtual display is online, awake, not mirrored and there is
+// a real display beside it, i.e. it is visible as an extra screen.
+static int cmdParkedCheck(void) {
+  CGDirectDisplayID ours = 0;
+  int others = 0;
+  for (NSNumber *n in onlineDisplays()) {
+    if (isOurVirtual(n.unsignedIntValue)) ours = n.unsignedIntValue;
+    else others++;
+  }
+  if (!ours || !others || CGDisplayIsAsleep(CGMainDisplayID())) return 0;
+  if (CGDisplayMirrorsDisplay(ours) != kCGNullDirectDisplay) return 0;
+  // A display that other displays mirror (a session, or a mirror set whose
+  // primary is ours) is not "loose" either.
+  for (NSNumber *n in onlineDisplays()) {
+    if (CGDisplayMirrorsDisplay(n.unsignedIntValue) == ours) return 0;
+  }
+  return 3;
 }
 
 // ---- Client commands ---------------------------------------------------------
@@ -1084,11 +1217,311 @@ static int cmdUninstallAgent(void) {
   return 0;
 }
 
+// ---- setup and doctor ----------------------------------------------------------
+//
+// Their output is for the person installing the tool, so it is in Korean like
+// the README.
+
+static NSMutableArray<NSString *> *gAdvice;
+
+static void report(BOOL ok, NSString *fmt, ...) NS_FORMAT_FUNCTION(2, 3);
+static void report(BOOL ok, NSString *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+  va_end(ap);
+  printf("[%s] %s\n", ok ? "정상" : "문제", msg.UTF8String);
+}
+static void advise(NSString *what) {
+  if (!gAdvice) gAdvice = [NSMutableArray array];
+  if (![gAdvice containsObject:what]) [gAdvice addObject:what];
+}
+
+static NSString *sunshineConfigDir(void) {
+  return [NSHomeDirectory() stringByAppendingPathComponent:@".config/sunshine"];
+}
+
+static NSArray<NSDictionary *> *wantedApps(void) {
+  NSString *exe = [selfPath() stringByResolvingSymlinksInPath];
+  NSMutableArray *a = [NSMutableArray array];
+  for (NSArray<NSString *> *e in @[@[@"Virtual Display", @"", @"virtual-display.png"], @[@"Virtual Display 1.5x", @" --scale 1.5", @"virtual-display-1.5x.png"],
+                                   @[@"Virtual Display 2x", @" --scale 2", @"virtual-display-2x.png"]]) {
+    [a addObject:@{
+      @"name": e[0],
+      @"image-path": [sunshineConfigDir() stringByAppendingPathComponent:e[2]],
+      @"prep-cmd": @[@{@"do": [NSString stringWithFormat:@"%@ up%@", exe, e[1]], @"undo": [exe stringByAppendingString:@" down"]}],
+      @"cmd": [exe stringByAppendingString:@" wait"],
+      @"auto-detach": @NO,
+      @"wait-all": @NO,
+      @"exit-timeout": @5,
+    }];
+  }
+  return a;
+}
+
+// Checks everything a working setup needs and prints what to do about each
+// thing that is off. Changes nothing. Returns the number of problems.
+static int cmdDoctor(void) {
+  int problems = 0;
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *exe = [selfPath() stringByResolvingSymlinksInPath];
+
+  // Sunshine itself
+  NSString *app = sunshineApp();
+  NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Contents/Info.plist"]];
+  if (info) {
+    report(YES, @"Sunshine이 설치되어 있습니다: %@ (버전 %@)", app, info[@"CFBundleShortVersionString"] ?: @"알 수 없음");
+  } else {
+    problems++;
+    report(NO, @"Sunshine이 %@에 없습니다.", app);
+    advise(@"Sunshine을 /Applications에 설치하고 한 번 실행합니다(https://github.com/LizardByte/Sunshine/releases).");
+  }
+  NSDictionary<NSNumber *, NSNumber *> *procs = sunshineProcesses(NULL);
+  double sunshineStart = 0;
+  for (NSNumber *t in procs.allValues) sunshineStart = MAX(sunshineStart, t.doubleValue);
+  NSString *log = liveSunshineLog(defaultSunshineLog());
+  if (!procs.count) {
+    problems++;
+    report(NO, @"Sunshine이 실행 중이 아닙니다.");
+    if (info) advise(@"Sunshine을 실행합니다: open -g /Applications/Sunshine.app");
+  } else {
+    report(YES, @"Sunshine이 실행 중입니다 (pid %@).", [[procs.allKeys valueForKey:@"stringValue"] componentsJoinedByString:@", "]);
+    int state = sunshineServerState();
+    if (state < 0) {
+      problems++;
+      report(NO, @"Sunshine이 응답하지 않습니다(serverinfo 요청에 5초 안에 답이 없음).");
+      advise(@"접속 중인 기기가 없으면 Sunshine을 다시 시작합니다. 막 시작한 직후라면 10초 뒤에 다시 점검합니다.");
+    } else {
+      report(YES, @"Sunshine이 응답합니다 (%@).", state ? @"실행 중인 앱 없음" : @"앱 실행 중");
+    }
+    NSString *text = [NSString stringWithContentsOfFile:log encoding:NSUTF8StringEncoding error:nil] ?: [NSString stringWithContentsOfFile:log encoding:NSISOLatin1StringEncoding error:nil];
+    if (!text) {
+      problems++;
+      report(NO, @"Sunshine 로그를 읽을 수 없습니다: %@", log);
+    } else if ([text containsString:@"No screen capture permission"]) {
+      problems++;
+      report(NO, @"Sunshine에 화면 녹화 권한이 없습니다(로그에 \"No screen capture permission\").");
+      advise(@"시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 녹화에서 Sunshine을 켠 뒤 Sunshine을 다시 시작합니다. 설정 화면 열기: open \"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture\"");
+    } else {
+      int fatal = 0;
+      for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        if ([line containsString:@"]: Fatal: "]) fatal++;
+      }
+      if (fatal) {
+        problems++;
+        report(NO, @"Sunshine 로그에 Fatal 줄이 %d개 있습니다: %@", fatal, log);
+        advise(@"Sunshine 로그의 Fatal 줄을 확인합니다. 접속 중인 기기가 없으면 Sunshine을 다시 시작해 봅니다.");
+      } else {
+        report(YES, @"Sunshine 로그에 화면 녹화 권한 오류와 Fatal 줄이 없습니다 (%@).", log.lastPathComponent);
+      }
+    }
+  }
+
+  // Our daemon and its launch agent
+  NSDictionary *agent = [NSDictionary dictionaryWithContentsOfFile:agentPath()];
+  NSString *agentExe = [agent[@"ProgramArguments"] firstObject];
+  if (!agent) {
+    problems++;
+    report(NO, @"로그인 때 상주 프로세스를 띄우는 등록이 없습니다.");
+    advise(@"설치를 실행합니다: vdisplay setup");
+  } else if (![agentExe isEqual:exe]) {
+    problems++;
+    report(NO, @"상주 프로세스 등록이 다른 실행 파일을 가리킵니다: %@ (지금 실행한 파일은 %@)", agentExe, exe);
+    advise(@"쓰려는 실행 파일로 설치를 다시 실행합니다: vdisplay setup");
+  } else {
+    report(YES, @"상주 프로세스가 로그인 때 뜨도록 등록되어 있습니다.");
+  }
+  NSDictionary *state = readJSON(statePath());
+  pid_t daemon = daemonPid();
+  if (!daemon) {
+    problems++;
+    report(NO, @"상주 프로세스가 실행 중이 아닙니다.");
+    advise(@"설치를 실행합니다: vdisplay setup (그래도 안 뜨면 ~/Library/Logs/sunshine-vdisplay.log를 봅니다)");
+  } else {
+    report(YES, @"상주 프로세스가 실행 중입니다 (pid %d).", daemon);
+    CGDirectDisplayID ours = 0;
+    for (NSNumber *n in onlineDisplays()) {
+      if (isOurVirtual(n.unsignedIntValue)) ours = n.unsignedIntValue;
+    }
+    BOOL onDemand = [state[@"on_demand"] boolValue];
+    if ([state[@"active"] boolValue]) {
+      report(YES, @"지금 접속 세션이 열려 있습니다 (%@).", state[@"requested"] ?: @"");
+    } else if (!ours && onDemand) {
+      report(YES, @"가상 디스플레이는 접속할 때만 만드는 설정이고, 지금은 없습니다.");
+    } else if (!ours) {
+      problems++;
+      report(NO, @"가상 디스플레이가 보이지 않습니다.");
+      advise(@"상주 프로세스를 다시 시작합니다: vdisplay stop (등록되어 있으면 저절로 다시 뜹니다)");
+    } else if (cmdParkedCheck() == 3) {
+      problems++;
+      report(NO, @"가상 디스플레이가 숨겨지지 않고 확장 화면으로 나와 있습니다.");
+      advise(@"30초 안에 저절로 다시 숨겨집니다. 그대로면 상주 프로세스를 다시 시작합니다: vdisplay stop");
+    } else {
+      report(YES, @"가상 디스플레이(ID %u)가 실제 화면의 미러로 숨겨져 있습니다.", ours);
+    }
+    if (ours && !onDemand && sunshineStart > 0 && sunshineStart < [state[@"created"] doubleValue]) {
+      problems++;
+      report(NO, @"Sunshine이 가상 디스플레이보다 먼저 시작해서 그 화면을 송출하지 못합니다.");
+      advise(@"접속 중인 기기가 없으면 상주 프로세스가 30초 안에 Sunshine을 다시 시작합니다. 접속 중이면 접속을 끝낸 뒤 다시 점검합니다.");
+    }
+  }
+
+  // Sunshine app entries
+  NSString *appsPath = [sunshineConfigDir() stringByAppendingPathComponent:@"apps.json"];
+  NSDictionary *apps = readJSON(appsPath);
+  if (!apps) {
+    problems++;
+    report(NO, @"%@을 읽을 수 없습니다.", appsPath);
+    advise(@"Sunshine을 한 번 실행해 설정 파일이 만들어지게 한 뒤 설치를 실행합니다: vdisplay setup");
+  } else {
+    NSMutableArray *have = [NSMutableArray array], *missing = [NSMutableArray array], *foreign = [NSMutableArray array];
+    for (NSDictionary *want in wantedApps()) {
+      NSDictionary *found = nil;
+      for (NSDictionary *a in apps[@"apps"]) {
+        if ([a isKindOfClass:[NSDictionary class]] && [a[@"name"] isEqual:want[@"name"]]) found = a;
+      }
+      NSString *doCmd = [found[@"prep-cmd"] isKindOfClass:[NSArray class]] ? [[found[@"prep-cmd"] firstObject] objectForKey:@"do"] : nil;
+      if (!found) [missing addObject:want[@"name"]];
+      else if (![doCmd hasPrefix:[exe stringByAppendingString:@" up"]]) [foreign addObject:want[@"name"]];
+      else {
+        [have addObject:want[@"name"]];
+        NSString *img = found[@"image-path"];
+        if (img.length && ![fm fileExistsAtPath:img]) {
+          problems++;
+          report(NO, @"\"%@\" 항목의 그림 파일이 없습니다: %@", want[@"name"], img);
+          advise(@"설치를 실행하면 그림이 복사됩니다: vdisplay setup");
+        }
+      }
+    }
+    if (have.count) report(YES, @"Sunshine 앱 항목이 있습니다: %@", [have componentsJoinedByString:@", "]);
+    if (missing.count) {
+      problems++;
+      report(NO, @"Sunshine 앱 항목이 없습니다: %@", [missing componentsJoinedByString:@", "]);
+      advise(@"설치를 실행합니다: vdisplay setup");
+    }
+    if (foreign.count) {
+      problems++;
+      report(NO, @"이름은 같지만 이 실행 파일(%@)을 부르지 않는 항목이 있습니다: %@", exe, [foreign componentsJoinedByString:@", "]);
+      advise(@"apps.json에서 그 항목의 명령 경로를 고치거나 항목을 지운 뒤 설치를 실행합니다: vdisplay setup");
+    }
+  }
+
+  printf("\n");
+  if (!problems) {
+    printf("문제가 없습니다. Moonlight 앱 목록에서 \"Virtual Display\" 항목으로 접속하면 됩니다.\n");
+    printf("처음이라면 Sunshine 웹 화면(https://localhost:47990)에서 관리자 계정을 만들고 Moonlight를 페어링해야 합니다.\n");
+  } else {
+    printf("다음에 할 일:\n");
+    int i = 1;
+    for (NSString *a in gAdvice) printf("%d. %s\n", i++, a.UTF8String);
+  }
+  return problems;
+}
+
+// Installs everything that needs no password: the launch agent, the cover
+// images and the three Sunshine app entries. Existing entries with the same
+// names are left alone. Then runs the checks.
+static int cmdSetup(void) {
+  NSFileManager *fm = [NSFileManager defaultManager];
+  NSString *exe = [selfPath() stringByResolvingSymlinksInPath];
+  NSString *conf = sunshineConfigDir();
+  NSString *appsPath = [conf stringByAppendingPathComponent:@"apps.json"];
+  BOOL appsChanged = NO;
+
+  if (sessionActive()) {
+    printf("지금 접속 세션이 열려 있어서 설치를 하지 않았습니다. 접속을 끝낸 뒤 다시 실행하십시오.\n");
+    return 1;
+  }
+
+  // Cover images: installed next to the binary by "make install", or in the
+  // source tree when run from build/.
+  NSString *bin = [exe stringByDeletingLastPathComponent];
+  NSArray<NSString *> *sources = @[[[bin stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"share/sunshine-vdisplay"],
+                                   [[bin stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"assets"]];
+  if ([fm fileExistsAtPath:conf]) {
+    for (NSDictionary *want in wantedApps()) {
+      NSString *name = [want[@"image-path"] lastPathComponent], *dst = want[@"image-path"];
+      for (NSString *dir in sources) {
+        NSString *src = [dir stringByAppendingPathComponent:name];
+        if (![fm fileExistsAtPath:src]) continue;
+        if (![fm contentsEqualAtPath:src andPath:dst]) {
+          [fm removeItemAtPath:dst error:nil];
+          if ([fm copyItemAtPath:src toPath:dst error:nil]) printf("그림을 복사했습니다: %s\n", dst.UTF8String);
+        }
+        break;
+      }
+    }
+  }
+
+  // App entries
+  NSData *raw = [NSData dataWithContentsOfFile:appsPath];
+  NSMutableDictionary *apps = raw ? [NSJSONSerialization JSONObjectWithData:raw options:NSJSONReadingMutableContainers error:nil] : nil;
+  if (![apps isKindOfClass:[NSMutableDictionary class]] || ![apps[@"apps"] isKindOfClass:[NSMutableArray class]]) {
+    printf("%s을 읽을 수 없어 앱 항목은 넣지 않았습니다. Sunshine을 한 번 실행한 뒤 다시 실행하십시오.\n", appsPath.UTF8String);
+  } else {
+    NSMutableArray *list = apps[@"apps"];
+    NSMutableArray *added = [NSMutableArray array];
+    for (NSDictionary *want in wantedApps()) {
+      BOOL exists = NO;
+      for (NSDictionary *a in list) {
+        if ([a isKindOfClass:[NSDictionary class]] && [a[@"name"] isEqual:want[@"name"]]) exists = YES;
+      }
+      if (exists) continue;
+      [list addObject:want];
+      [added addObject:want[@"name"]];
+    }
+    if (added.count) {
+      NSDateFormatter *df = [[NSDateFormatter alloc] init];
+      df.dateFormat = @"yyyyMMdd-HHmmss";
+      NSString *backup = [NSString stringWithFormat:@"%@.bak-%@", appsPath, [df stringFromDate:[NSDate date]]];
+      NSData *out = [NSJSONSerialization dataWithJSONObject:apps options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys | NSJSONWritingWithoutEscapingSlashes error:nil];
+      if (out && [fm copyItemAtPath:appsPath toPath:backup error:nil] && [out writeToFile:appsPath atomically:YES]) {
+        appsChanged = YES;
+        printf("Sunshine 앱 항목을 넣었습니다: %s\n", [added componentsJoinedByString:@", "].UTF8String);
+        printf("바꾸기 전 파일: %s\n", backup.UTF8String);
+      } else {
+        printf("앱 항목을 쓰지 못했습니다: %s\n", appsPath.UTF8String);
+      }
+    } else {
+      printf("Sunshine 앱 항목은 이미 있어서 그대로 두었습니다.\n");
+    }
+  }
+
+  // Launch agent and daemon. Re-registering restarts the daemon, and the new
+  // daemon restarts Sunshine once (when nobody is connected), which also makes
+  // Sunshine read the new app entries.
+  NSDictionary *agent = [NSDictionary dictionaryWithContentsOfFile:agentPath()];
+  BOOL daemonRestarted = NO;
+  if (![[agent[@"ProgramArguments"] firstObject] isEqual:exe] || !daemonPid()) {
+    cmdInstallAgent();
+    daemonRestarted = YES;
+    for (int i = 0; i < 100 && !daemonPid(); i++) usleep(100000);
+  } else {
+    printf("상주 프로세스는 이미 등록되어 실행 중이라 그대로 두었습니다.\n");
+  }
+  if (appsChanged && !daemonRestarted && sunshineProcesses(NULL).count) {
+    if (sunshineIdle(defaultSunshineLog()) && sunshineServerState() == 1) {
+      printf("새 앱 항목을 읽도록 Sunshine을 다시 시작합니다.\n");
+      relaunchSunshine();
+    } else {
+      printf("접속 중인 기기가 있어 Sunshine을 다시 시작하지 않았습니다. 새 앱 항목은 Sunshine을 다시 시작한 뒤에 보입니다.\n");
+    }
+  }
+  if (daemonRestarted || appsChanged) {
+    printf("Sunshine이 다시 뜨기를 기다립니다...\n");
+    sleep(8);
+    for (int i = 0; i < 20 && sunshineProcesses(NULL).count && sunshineServerState() < 0; i++) sleep(1);
+  }
+  printf("\n점검 결과:\n");
+  return cmdDoctor() ? 1 : 0;
+}
+
 static void usage(void) {
   fprintf(stderr,
           "usage: vdisplay up [--width W --height H --fps F] [--privacy black|disable|none] [--scale auto|1|2|N.N]\n"
           "                   [--no-watch] [--grace SEC] [--connect-timeout SEC] [--sunshine-log PATH]\n"
           "       vdisplay wait | down | status | list | restore | stop\n"
+          "       vdisplay setup | doctor\n"
           "       vdisplay install-agent | uninstall-agent\n"
           "W, H and F default to SUNSHINE_CLIENT_WIDTH, SUNSHINE_CLIENT_HEIGHT and SUNSHINE_CLIENT_FPS.\n"
           "--scale takes a magnification from 1 to 3; a fraction such as 1.5 renders a W/1.5 x H/1.5 workspace at 2x pixels.\n"
@@ -1097,6 +1530,7 @@ static void usage(void) {
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 2) {
       usage();
       return 2;
@@ -1111,7 +1545,7 @@ int main(int argc, const char *argv[]) {
     int grace = env[@"VDISPLAY_GRACE"] ? [env[@"VDISPLAY_GRACE"] intValue] : 10;
     int connectTimeout = 120;
     BOOL watch = YES;
-    NSString *sunshineLog = [NSHomeDirectory() stringByAppendingPathComponent:@".config/sunshine/sunshine.log"];
+    NSString *sunshineLog = defaultSunshineLog();
 
     int first = [cmd isEqual:@"guard"] ? 3 : [cmd isEqual:@"setmode"] ? argc : 2;
     for (int i = first; i < argc; i++) {
@@ -1145,8 +1579,11 @@ int main(int argc, const char *argv[]) {
     if ([cmd isEqual:@"wait"]) return cmdWait();
     if ([cmd isEqual:@"stop"]) return cmdStop();
     if ([cmd isEqual:@"status"]) return cmdStatus();
+    if ([cmd isEqual:@"parked-check"]) return cmdParkedCheck();
     if ([cmd isEqual:@"list"]) return cmdList();
     if ([cmd isEqual:@"restore"]) return cmdRestore(sunshineLog);
+    if ([cmd isEqual:@"setup"]) return cmdSetup();
+    if ([cmd isEqual:@"doctor"]) return cmdDoctor() ? 1 : 0;
     if ([cmd isEqual:@"install-agent"]) return cmdInstallAgent();
     if ([cmd isEqual:@"uninstall-agent"]) return cmdUninstallAgent();
     if ([cmd isEqual:@"setmode"] && argc == 7) {

@@ -44,7 +44,7 @@ Sunshine 자체는 고치지 않습니다. Sunshine의 앱 항목에 접속 전�
 2. Moonlight가 Sunshine의 "Virtual Display" 앱을 실행하면, Sunshine이 접속 전 명령 `vdisplay up`을 실행하고 끝날 때까지 기다립니다. 이때 환경변수 `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT`, `SUNSHINE_CLIENT_FPS`로 클라이언트 해상도와 주사율을 넘겨줍니다.
 3. `vdisplay up`은 상주 프로세스에 요청을 보냅니다. 상주 프로세스가 가상 디스플레이의 해상도를 바꾸고 주 화면으로 올린 뒤 실제 화면을 가립니다. 가려진 것이 확인되면 `vdisplay up`이 성공으로 끝나고, 아니면 실패로 끝나 Sunshine이 접속을 취소합니다.
 4. Sunshine(macOS)은 `output_name` 설정이 비어 있으면 주 화면을 송출하므로 가상 디스플레이를 송출합니다.
-5. 상주 프로세스는 Sunshine 로그(`~/.config/sunshine/sunshine.log`)의 `CLIENT CONNECTED`, `CLIENT DISCONNECTED` 줄을 읽습니다. 마지막 클라이언트가 끊기고 10초가 지나면 실제 화면을 되돌리고 가상 디스플레이를 다시 숨깁니다. Sunshine은 Moonlight에서 "앱 종료"를 눌렀을 때만 종료 명령(`vdisplay down`)을 실행하기 때문에 이 감시가 필요합니다.
+5. 상주 프로세스는 실행 중인 Sunshine이 열어 둔 로그 파일(보통 `~/.config/sunshine/sunshine.log`)의 `CLIENT CONNECTED`, `CLIENT DISCONNECTED` 줄을 읽습니다. 마지막 클라이언트가 끊기고 10초가 지나면 실제 화면을 되돌리고 가상 디스플레이를 다시 숨깁니다. Sunshine은 Moonlight에서 "앱 종료"를 눌렀을 때만 종료 명령(`vdisplay down`)을 실행하기 때문에 이 감시가 필요합니다.
 
 ### 가상 디스플레이를 미리 만들어 두는 이유
 
@@ -60,15 +60,31 @@ Sunshine 자체는 고치지 않습니다. Sunshine의 앱 항목에 접속 전�
 make install
 ```
 
-`~/.local/bin/vdisplay`에 설치됩니다. sudo는 필요 없습니다. 이어서 상주 프로세스를 로그인 때 뜨도록 등록합니다.
+`~/.local/bin/vdisplay`와 그림 파일(`~/.local/share/sunshine-vdisplay/`)이 설치됩니다. sudo는 필요 없습니다. 이어서 설치 명령을 실행합니다. Sunshine을 한 번 실행해 화면 기록 권한까지 받아 둔 상태에서, 접속 중인 기기가 없을 때 실행합니다.
 
 ```bash
-~/.local/bin/vdisplay install-agent
+~/.local/bin/vdisplay setup
 ```
 
-`~/Library/LaunchAgents/local.sunshine-vdisplay.plist`가 만들어지고 상주 프로세스가 바로 뜹니다.
+설치 명령이 하는 일은 다음과 같습니다.
 
-다음으로 Sunshine에 앱 항목을 추가합니다. `~/.config/sunshine/apps.json`을 먼저 복사해 두고, `apps` 배열에 아래 항목을 넣습니다. Sunshine 웹 화면(Applications)에서 같은 값으로 추가해도 됩니다. 파일을 직접 고쳤다면 Sunshine을 다시 시작해야 읽힙니다.
+- 상주 프로세스를 로그인 때 뜨도록 등록하고 바로 띄웁니다(`~/Library/LaunchAgents/local.sunshine-vdisplay.plist`).
+- 그림 세 장을 `~/.config/sunshine/`에 복사합니다.
+- `~/.config/sunshine/apps.json`에 "Virtual Display", "Virtual Display 1.5x", "Virtual Display 2x" 항목을 넣습니다. 바꾸기 전 파일을 `apps.json.bak-날짜-시각`으로 남기고, 같은 이름의 항목이 이미 있으면 건드리지 않습니다.
+- 접속 중인 기기가 없으면 Sunshine을 한 번 다시 시작해 새 항목을 읽게 합니다.
+- 마지막에 점검을 돌려 결과를 보여 줍니다.
+
+점검만 따로 하려면 아래 명령을 씁니다. 아무것도 바꾸지 않고, Sunshine 설치와 실행과 응답, 화면 기록 권한 오류, 상주 프로세스, 가상 디스플레이 상태, 앱 항목을 확인한 뒤 문제가 있으면 다음에 할 일을 알려 줍니다.
+
+```bash
+~/.local/bin/vdisplay doctor
+```
+
+Sunshine 관리자 계정을 만드는 일과 Moonlight 페어링은 Sunshine 웹 화면(`https://localhost:47990`)에서 직접 해야 합니다. 화면 기록 권한도 macOS가 사람 손으로만 켜게 합니다.
+
+### 손으로 설치하기
+
+설치 명령을 쓰지 않고 하나씩 하려면, 먼저 `~/.local/bin/vdisplay install-agent`로 상주 프로세스를 등록합니다. 다음으로 Sunshine에 앱 항목을 추가합니다. `~/.config/sunshine/apps.json`을 먼저 복사해 두고, `apps` 배열에 아래 항목을 넣습니다. Sunshine 웹 화면(Applications)에서 같은 값으로 추가해도 됩니다. 파일을 직접 고쳤다면 Sunshine을 다시 시작해야 읽힙니다.
 
 명령 경로는 절대 경로여야 합니다. `/Users/<사용자 이름>` 자리에 자기 홈 폴더 경로를 넣습니다. 그림은 이 저장소의 `assets/virtual-display.png`를 `~/.config/sunshine/`에 복사해서 씁니다(없어도 동작합니다).
 
@@ -116,6 +132,8 @@ Moonlight의 앱 목록에서 "Virtual Display"를 고르면 가상 디스플레
 | `vdisplay list` | 연결된 디스플레이 목록을 보여 줍니다. |
 | `vdisplay restore` | 비상 복구입니다. 접속을 끝내고, 꺼진 채 남은 실제 화면을 다시 켭니다. |
 | `vdisplay stop` | 상주 프로세스를 끕니다(등록돼 있으면 launchd가 다시 띄웁니다). |
+| `vdisplay setup` | 설치를 한 번에 합니다(위 "설치"). |
+| `vdisplay doctor` | 설치 상태를 점검하고 다음에 할 일을 알려 줍니다. 아무것도 바꾸지 않습니다. |
 | `vdisplay install-agent`, `vdisplay uninstall-agent` | 로그인 때 상주 프로세스가 뜨도록 등록하거나 등록을 지웁니다. |
 
 `vdisplay up`의 선택 항목은 다음과 같습니다.
@@ -150,6 +168,9 @@ Moonlight의 앱 목록에서 "Virtual Display"를 고르면 가상 디스플레
 - 덮개를 닫고 외부 모니터만 쓰는 상태에서 그 모니터를 끄면 macOS가 "덮개 닫힘, 화면 없음"으로 보고 맥을 재웁니다(전원 로그의 Clamshell Sleep). 그래서 덮개가 닫혀 있으면 `disable` 대신 `black`을 씁니다.
 - 접속해 있는 동안 도구가 화면 절전과 시스템 잠자기를 막고, 끝나면 풉니다. 시작할 때와 되돌릴 때 화면을 깨웁니다.
 - 접속이 없을 때는 상주 프로세스가 2초마다 가상 디스플레이가 숨겨져 있는지 확인합니다. 덮개를 열거나 케이블을 뽑아 화면 구성이 바뀌면서 가상 디스플레이가 별도 확장 화면으로 드러나면 다시 숨깁니다.
+- 화면 구성이 바뀌었다는 macOS의 통지는 AppKit 이벤트 루프가 돌 때만 옵니다. 상주 프로세스는 그 루프로 통지를 받고, 통지를 놓친 경우에 대비해 30초마다 새 프로세스를 잠깐 띄워 지금 화면 구성을 다시 확인합니다.
+- Sunshine 실행 파일은 실행될 때마다(`Sunshine --version`도 포함) `sunshine.log`를 `sunshine.log.1`로 밀어내고 새 파일을 씁니다. 이미 실행 중인 Sunshine은 밀려난 파일에 계속 쓰므로, 상주 프로세스는 파일 이름이 아니라 실행 중인 Sunshine이 열어 둔 파일을 찾아 읽습니다.
+- 상주 프로세스가 Sunshine을 다시 시작하는 것은 두 가지가 모두 확인될 때뿐입니다. Sunshine 로그에 접속 중인 클라이언트가 없고, Sunshine의 `serverinfo` 응답이 실행 중인 앱이 없다고 할 때입니다. 하나라도 아니면 30초 뒤에 다시 봅니다.
 
 ## 알려진 한계
 
