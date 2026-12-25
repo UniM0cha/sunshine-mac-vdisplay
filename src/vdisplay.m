@@ -605,7 +605,7 @@ static void startSession(NSDictionary *req) {
     gPrivacy = PrivacyBlack;
   }
   if (scale == 2 && ((width % 2) || (height % 2))) scale = 1;
-  logmsg(@"session start: %dx%d@%d scale=%d privacy=%d id=%@", width, height, fps, scale, gPrivacy, sid);
+  logmsg(@"session start: %dx%d@%d scale=%d zoom=%@ privacy=%d id=%@", width, height, fps, scale, req[@"zoom"] ?: @(scale), gPrivacy, sid);
   logDisplays(@"displays before:");
 
   gPhysical = [NSMutableArray array];
@@ -1086,11 +1086,12 @@ static int cmdUninstallAgent(void) {
 
 static void usage(void) {
   fprintf(stderr,
-          "usage: vdisplay up [--width W --height H --fps F] [--privacy black|disable|none] [--scale auto|1|2]\n"
+          "usage: vdisplay up [--width W --height H --fps F] [--privacy black|disable|none] [--scale auto|1|2|N.N]\n"
           "                   [--no-watch] [--grace SEC] [--connect-timeout SEC] [--sunshine-log PATH]\n"
           "       vdisplay wait | down | status | list | restore | stop\n"
           "       vdisplay install-agent | uninstall-agent\n"
           "W, H and F default to SUNSHINE_CLIENT_WIDTH, SUNSHINE_CLIENT_HEIGHT and SUNSHINE_CLIENT_FPS.\n"
+          "--scale takes a magnification from 1 to 3; a fraction such as 1.5 renders a W/1.5 x H/1.5 workspace at 2x pixels.\n"
           "Defaults for the other options can be set with VDISPLAY_PRIVACY, VDISPLAY_SCALE and VDISPLAY_GRACE.\n");
 }
 
@@ -1163,13 +1164,28 @@ int main(int argc, const char *argv[]) {
       return 2;
     }
     NSUInteger p = [@[@"none", @"black", @"disable"] indexOfObject:privacyName];
-    int scale = [scaleName isEqual:@"auto"] ? (width >= 3000 ? 2 : 1) : scaleName.intValue;
-    if (p == NSNotFound || (scale != 1 && scale != 2)) {
+    // --scale is how much larger things look than at 1 pixel per point.
+    // 1 and 2 map directly to a plain and a HiDPI mode of the requested size.
+    // Anything in between (1.5, say) is done the way macOS does its "scaled"
+    // resolutions: a workspace of W/zoom x H/zoom points is rendered at 2x
+    // pixels, and Sunshine scales the capture down to the size the client asked for.
+    char *zoomEnd = NULL;
+    double zoom = [scaleName isEqual:@"auto"] ? (width >= 3000 ? 2 : 1) : strtod(scaleName.UTF8String, &zoomEnd);
+    if (p == NSNotFound || (zoomEnd && (*zoomEnd || zoomEnd == scaleName.UTF8String)) || !(zoom >= 1 && zoom <= 3)) {
       usage();
       return 2;
     }
+    int scale = zoom == 1 ? 1 : 2;
+    if (zoom != 1 && zoom != 2) {
+      width = (int) lround(width / zoom) * 2;
+      height = (int) lround(height / zoom) * 2;
+      if (width > 7680 || height > 4320) {
+        fprintf(stderr, "vdisplay: --scale %s needs a %dx%d pixel display, which is too large\n", scaleName.UTF8String, width, height);
+        return 2;
+      }
+    }
     return cmdUp(@{
-      @"width": @(width), @"height": @(height), @"fps": @(fps), @"scale": @(scale), @"privacy": @(p), @"watch": @(watch),
+      @"width": @(width), @"height": @(height), @"fps": @(fps), @"scale": @(scale), @"zoom": @(zoom), @"privacy": @(p), @"watch": @(watch),
       @"grace": @(grace), @"connect_timeout": @(connectTimeout), @"sunshine_log": sunshineLog
     }, sunshineLog);
   }
