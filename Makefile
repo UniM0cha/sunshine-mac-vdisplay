@@ -15,11 +15,12 @@ install: $(BIN)
 	mkdir -p $(PREFIX)/share/sunshine-vdisplay
 	cp assets/*.png $(PREFIX)/share/sunshine-vdisplay/
 
-# Lid and built-in display rules against fake displays; touches no real display.
-test: build/lid_test
-	@d=$$(mktemp -d) && CFFIXED_USER_HOME=$$d build/lid_test; s=$$?; rm -rf $$d; exit $$s
+# The lid and built-in display rules against fake displays, and the reading of
+# Sunshine's log against made-up log lines. Touches no real display and no Sunshine.
+test: build/lid_test build/sunshine_log_test
+	@d=$$(mktemp -d) && CFFIXED_USER_HOME=$$d build/lid_test && CFFIXED_USER_HOME=$$d build/sunshine_log_test; s=$$?; rm -rf $$d; exit $$s
 
-build/lid_test: tests/lid_test.m src/vdisplay.m
+build/%_test: tests/%_test.m src/vdisplay.m
 	mkdir -p build
 	clang -fobjc-arc -O0 -Wall -Wno-deprecated-declarations -Wno-unused-function \
 		-framework Foundation -framework AppKit -framework CoreGraphics -framework IOKit \

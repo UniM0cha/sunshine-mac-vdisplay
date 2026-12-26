@@ -380,6 +380,106 @@ static int runTool(NSString *tool, NSArray *args) {
   return t.terminationStatus;
 }
 
+// ---- A Sunshine that broke itself ---------------------------------------------
+//
+// Sunshine keeps its running app in one object (proc_t in its src/process.cpp)
+// that several of its threads use without a lock. When a client quits the app,
+// one thread stops it and runs the "undo" commands. If another thread asks "is
+// the app running?" in that moment, it finds the app gone and runs the same
+// clean-up a second time. Both then step the same "next undo command" pointer
+// back, past the start of the list. From then on every launch request fails
+// (the log says "Property tree is empty") until Sunshine is restarted. Seen
+// with Sunshine 2026.1226.45032.
+//
+// Nothing outside Sunshine can prevent that for certain, so the daemon reads
+// the log for the two signs and restarts Sunshine while nobody is connected.
+
+static NSString *gBrokenWhy;  // why Sunshine has to be restarted; nil while its log shows nothing wrong
+static BOOL gUndoSeen;  // our undo command ran since our last do command
+static NSNumber *gScanFile;  // the log being read, by file number: every start of Sunshine begins a new file
+static NSNumber *gScanDone;  // the log of the Sunshine that was restarted for this: not read again
+static unsigned long long gScanOffset;
+static NSMutableData *gScanRest;  // a last line that is not complete yet
+
+// What one line of Sunshine's log says about that. Like sunshineLineEvent(),
+// only a whole line in Sunshine's own format counts. Returns the reason when
+// this line shows that Sunshine is broken.
+static NSString *sunshineBrokenLine(NSString *line, NSString *exe, BOOL *undoSeen) {
+  static NSRegularExpression *re;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    re = [NSRegularExpression regularExpressionWithPattern:@"^\\[\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\]: (Info|Error): (.*?)\\r?$" options:0 error:nil];
+  });
+  NSTextCheckingResult *m = [re firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
+  if (!m) return nil;
+  BOOL error = [[line substringWithRange:[m rangeAtIndex:1]] isEqual:@"Error"];
+  NSString *text = [line substringWithRange:[m rangeAtIndex:2]];
+  if (error) return [text hasPrefix:@"Property tree is empty."] ? @"a launch request failed with \"Property tree is empty\"" : nil;
+  if ([text hasPrefix:[NSString stringWithFormat:@"Executing Do Cmd: [%@ up", exe]]) {
+    *undoSeen = NO;
+  } else if ([text isEqual:[NSString stringWithFormat:@"Executing Undo Cmd: [%@ down]", exe]]) {
+    if (*undoSeen) return @"it ran the clean-up after a session twice";
+    *undoSeen = YES;
+  }
+  return nil;
+}
+
+static void forgetSunshineLog(void) {
+  gBrokenWhy = nil;
+  gUndoSeen = NO;
+  gScanFile = nil;
+  gScanOffset = 0;
+  gScanRest = [NSMutableData data];
+}
+
+// Takes the next bytes of the log. A line can arrive in two pieces, and a
+// broken Sunshine writes bytes that are not text.
+static void scanSunshineBytes(NSData *chunk, NSString *exe) {
+  if (!gScanRest) gScanRest = [NSMutableData data];
+  [gScanRest appendData:chunk];
+  const char *bytes = gScanRest.bytes;
+  NSUInteger start = 0, len = gScanRest.length;
+  for (NSUInteger i = 0; i < len; i++) {
+    if (bytes[i] != '\n') continue;
+    NSData *raw = [NSData dataWithBytes:bytes + start length:i - start];
+    start = i + 1;
+    NSString *line = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithData:raw encoding:NSISOLatin1StringEncoding];
+    NSString *why = line ? sunshineBrokenLine(line, exe, &gUndoSeen) : nil;
+    if (why && !gBrokenWhy) gBrokenWhy = why;
+  }
+  [gScanRest replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
+  // Never a line of Sunshine's: do not let it grow without end.
+  if (gScanRest.length > 1 << 20) [gScanRest setLength:0];
+}
+
+// Reads what Sunshine has written to its log since the last call.
+static void scanSunshineLog(NSString *logFile) {
+  NSString *path = liveSunshineLog(logFile);
+  NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+  if (!attr) return;
+  NSNumber *file = attr[NSFileSystemFileNumber];
+  if ([file isEqual:gScanDone]) return;
+  unsigned long long size = attr.fileSize;
+  if (![file isEqual:gScanFile] || size < gScanOffset) {
+    forgetSunshineLog();
+    gScanFile = file;
+  }
+  if (size == gScanOffset) return;
+  NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
+  if (!h) return;
+  NSData *chunk = nil;
+  @try {
+    [h seekToFileOffset:gScanOffset];
+    chunk = [h readDataOfLength:(NSUInteger) MIN(size - gScanOffset, 8ull << 20)];
+  } @catch (NSException *e) {
+    chunk = nil;
+  }
+  [h closeFile];
+  if (!chunk.length) return;
+  gScanOffset += chunk.length;
+  scanSunshineBytes(chunk, [selfPath() stringByResolvingSymlinksInPath]);
+}
+
 // ---- Daemon ------------------------------------------------------------------
 //
 // The daemon owns one virtual display for its whole life. A process that has
@@ -987,6 +1087,58 @@ static void relaunchSunshine(void) {
   logmsg(@"relaunched %@%@", sunshineApp(), err ? [NSString stringWithFormat:@" (error: %@)", err] : @"");
 }
 
+// Why Sunshine must not be restarted now, or nil. Two independent signs are
+// needed before it is: its log (the file it really writes) shows no connected
+// client, and its serverinfo page says no app is running. No answer is retried
+// a few times before the log alone decides, because a Sunshine that does not
+// answer may be hung.
+static NSString *sunshineBusy(int *unanswered) {
+  if (gActive) return @"a session is active";
+  if (!sunshineIdle(gSunshineLog)) return @"its log shows a connected client";
+  int state = sunshineServerState();
+  if (state == 0) return @"it reports a running app";
+  if (state < 0 && ++*unanswered <= 3) return @"it does not answer on its serverinfo port";
+  *unanswered = 0;
+  return nil;
+}
+
+// Restarts a Sunshine whose log shows that it broke itself (see "A Sunshine
+// that broke itself"), as soon as nobody is connected. Called every 2 s.
+static void restartBrokenSunshine(void) {
+  static double lastLook, restarted[3];
+  static int unanswered;
+  static NSString *lastSaid;
+  scanSunshineLog(gSunshineLog);
+  if (!gBrokenWhy) {
+    lastSaid = nil;
+    return;
+  }
+  double now = CFAbsoluteTimeGetCurrent();
+  if (now - lastLook < 10) return;  // asking Sunshine can take seconds
+  lastLook = now;
+  NSString *bundle = nil;
+  if (!sunshineProcesses(&bundle).count) return;
+  NSString *wait = nil;
+  if (![[bundle stringByStandardizingPath] isEqual:sunshineApp()]) wait = [NSString stringWithFormat:@"it runs from %@, not %@. Restart Sunshine yourself.", bundle, sunshineApp()];
+  // A restart that does not help must not become a loop.
+  else if (restarted[0] && now - restarted[0] < 3600) wait = @"it was restarted for this three times within an hour. Restart Sunshine yourself.";
+  else if (restarted[2] && now - restarted[2] < 60) wait = @"it was restarted for this less than a minute ago";
+  else wait = sunshineBusy(&unanswered);
+  if (wait) {
+    if (![wait isEqual:lastSaid]) logmsg(@"Sunshine is broken (%@) but %@; not restarting it yet", gBrokenWhy, wait);
+    lastSaid = wait;
+    return;
+  }
+  logmsg(@"Sunshine is broken (%@) and nobody is connected; restarting Sunshine", gBrokenWhy);
+  restarted[0] = restarted[1];
+  restarted[1] = restarted[2];
+  restarted[2] = now;
+  lastSaid = nil;
+  relaunchSunshine();
+  gScanDone = gScanFile;
+  forgetSunshineLog();
+}
+
 // Sunshine cannot capture a display that appeared after it started capturing,
 // so a Sunshine older than our display has to be restarted once (only while no
 // client is connected).
@@ -997,19 +1149,8 @@ static void restartSunshineIfStale(void) {
   double newest = 0;
   for (NSNumber *t in procs.allValues) newest = MAX(newest, t.doubleValue);
   if (gOnDemand || newest > gCreated) return;
-  // Two independent signs are needed before Sunshine is restarted: its log
-  // (the file it really writes) shows no connected client, and its serverinfo
-  // page says no app is running. No answer is retried a few times before the
-  // log alone decides, because a Sunshine that does not answer may be hung.
   static int unanswered;
-  NSString *why = nil;
-  if (gActive) why = @"a session is active";
-  else if (!sunshineIdle(gSunshineLog)) why = @"its log shows a connected client";
-  else {
-    int state = sunshineServerState();
-    if (state == 0) why = @"it reports a running app";
-    else if (state < 0 && ++unanswered <= 3) why = @"it does not answer on its serverinfo port";
-  }
+  NSString *why = sunshineBusy(&unanswered);
   if (why) {
     logmsg(@"Sunshine predates the virtual display but %@; will retry the restart in 30s", why);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -1115,6 +1256,7 @@ static int cmdDaemon(NSString *sunshineLog) {
     // The other way round: the panel is on under a closed lid. Turning it off
     // is a display change, which parks the layout again a second later.
     if (!gReapplyScheduled) turnPanelOffUnderClosedLid();
+    restartBrokenSunshine();
     if (gActive || !gVirtualID || gReapplyScheduled || CGDisplayIsAsleep(CGMainDisplayID())) return;
     BOOL loose = currentPhysical().count && CGDisplayMirrorsDisplay(gVirtualID) == kCGNullDirectDisplay;
     // What this process believes about the displays can be out of date. Every
@@ -1444,7 +1586,9 @@ static NSArray<NSDictionary *> *wantedApps(void) {
       @"cmd": [exe stringByAppendingString:@" wait"],
       @"auto-detach": @NO,
       @"wait-all": @NO,
-      @"exit-timeout": @5,
+      // 0: Sunshine stops "vdisplay wait" at once. With a timeout it waits a
+      // second or two for it, and that wait is when its clean-up can run twice.
+      @"exit-timeout": @0,
     }];
   }
   return a;
@@ -1497,6 +1641,16 @@ static int cmdDoctor(void) {
       int fatal = 0;
       for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
         if ([line containsString:@"]: Fatal: "]) fatal++;
+      }
+      BOOL undoSeen = NO;
+      NSString *broken = nil;
+      for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        broken = broken ?: sunshineBrokenLine(line, exe, &undoSeen);
+      }
+      if (broken) {
+        problems++;
+        report(NO, @"Sunshine이 종료 처리를 두 번 겹쳐 실행해서 새 접속을 받지 못하는 상태입니다(로그에 \"Property tree is empty\" 또는 같은 undo 명령 두 번).");
+        advise(@"접속 중인 기기가 없으면 상주 프로세스가 Sunshine을 스스로 다시 시작합니다. 1분 뒤에도 그대로면 Sunshine을 직접 다시 시작합니다.");
       }
       if (fatal) {
         problems++;
@@ -1661,14 +1815,26 @@ static int cmdSetup(void) {
       [list addObject:want];
       [added addObject:want[@"name"]];
     }
-    if (added.count) {
+    // Entries an earlier version of this tool wrote: only the one value that
+    // version set, and only where the entry is still ours.
+    NSMutableArray *updated = [NSMutableArray array];
+    for (NSDictionary *want in wantedApps()) {
+      for (NSMutableDictionary *a in list) {
+        if (![a isKindOfClass:[NSMutableDictionary class]] || ![a[@"name"] isEqual:want[@"name"]] || ![a[@"cmd"] isEqual:want[@"cmd"]]) continue;
+        if (![a[@"exit-timeout"] isEqual:@5]) continue;
+        a[@"exit-timeout"] = want[@"exit-timeout"];
+        [updated addObject:want[@"name"]];
+      }
+    }
+    if (added.count || updated.count) {
       NSDateFormatter *df = [[NSDateFormatter alloc] init];
       df.dateFormat = @"yyyyMMdd-HHmmss";
       NSString *backup = [NSString stringWithFormat:@"%@.bak-%@", appsPath, [df stringFromDate:[NSDate date]]];
       NSData *out = [NSJSONSerialization dataWithJSONObject:apps options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys | NSJSONWritingWithoutEscapingSlashes error:nil];
       if (out && [fm copyItemAtPath:appsPath toPath:backup error:nil] && [out writeToFile:appsPath atomically:YES]) {
         appsChanged = YES;
-        printf("Sunshine 앱 항목을 넣었습니다: %s\n", [added componentsJoinedByString:@", "].UTF8String);
+        if (added.count) printf("Sunshine 앱 항목을 넣었습니다: %s\n", [added componentsJoinedByString:@", "].UTF8String);
+        if (updated.count) printf("Sunshine 앱 항목의 종료 대기 시간(exit-timeout)을 0으로 고쳤습니다: %s\n", [updated componentsJoinedByString:@", "].UTF8String);
         printf("바꾸기 전 파일: %s\n", backup.UTF8String);
       } else {
         printf("앱 항목을 쓰지 못했습니다: %s\n", appsPath.UTF8String);
