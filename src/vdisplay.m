@@ -397,7 +397,9 @@ static PrivacyMode gPrivacy = PrivacyBlack;
 static NSMutableArray<NSNumber *> *gPhysical;
 static NSMutableDictionary<NSNumber *, NSValue *> *gOrigins;
 static BOOL gReapplyScheduled;
-static BOOL gPanelLeftOff;  // parkLayout() left the built-in panel off because the lid is closed
+static BOOL gPanelLeftOff;  // the built-in panel is off because the lid is closed
+static double gPanelOffAt;  // when turnPanelOffUnderClosedLid() last turned the panel off
+static int gPanelOffStrikes;  // times in a row the panel came back on right after that
 static dispatch_source_t gVerifyTimer, gWatchTimer;
 static IOPMAssertionID gNoDisplaySleep, gNoSystemSleep;
 static NSString *gSunshineLog;
@@ -440,12 +442,19 @@ static NSArray<NSNumber *> *savedIDs(NSString *key) {
   return [a isKindOfClass:[NSArray class]] ? a : @[];
 }
 
+// CGDisplayIsBuiltin() answers only for a display that is online. For any other
+// ID, a display that is off or one that no longer exists, it returns an error
+// value that reads as true. So the panel's ID is remembered while it is online.
+static BOOL isBuiltinPanel(NSNumber *n) {
+  if ([onlineDisplays() containsObject:n]) return CGDisplayIsBuiltin(n.unsignedIntValue) == 1;
+  return [savedIDs(@"builtin") containsObject:n];
+}
+
 // macOS turns the built-in panel off when the lid closes beside another
 // display. That is not a display a session left disabled: turning it on again
-// would undo clamshell mode. The panel's ID is remembered while it is online,
-// because CGDisplayIsBuiltin() need not answer for a display that is off.
+// would undo clamshell mode.
 static BOOL offBecauseLidClosed(NSNumber *n) {
-  return lidClosed() && (CGDisplayIsBuiltin(n.unsignedIntValue) || [savedIDs(@"builtin") containsObject:n]);
+  return lidClosed() && ![onlineDisplays() containsObject:n] && isBuiltinPanel(n);
 }
 
 static void savePhysical(NSArray<NSNumber *> *ids) {
@@ -457,10 +466,53 @@ static void savePhysical(NSArray<NSNumber *> *ids) {
     if (![all containsObject:n] && ![online containsObject:n] && offBecauseLidClosed(n)) [all addObject:n];
   }
   for (NSNumber *n in all) {
-    BOOL is = [online containsObject:n] ? CGDisplayIsBuiltin(n.unsignedIntValue) : [savedIDs(@"builtin") containsObject:n];
-    if (is) [builtin addObject:n];
+    if (isBuiltinPanel(n)) [builtin addObject:n];
   }
   writeJSON(physicalPath(), @{@"physical": all, @"builtin": builtin});
+}
+
+// The built-in panel, when it is on under a closed lid beside another display.
+// macOS can leave it like that, for example after a Screen Sharing session that
+// had taken over the displays ends. nil when the panel is the only display
+// besides ours: something has to stay on.
+static NSNumber *panelOnUnderClosedLid(void) {
+  if (!lidClosed()) return nil;
+  NSNumber *panel = nil;
+  BOOL other = NO;
+  for (NSNumber *n in currentPhysical()) {
+    if (isBuiltinPanel(n)) panel = n;
+    else other = YES;
+  }
+  return other ? panel : nil;
+}
+
+// Turns that panel off, as closing the lid does. If macOS turns it on again
+// right away three times in a row, leaves it alone until the lid has been open.
+static BOOL turnPanelOffUnderClosedLid(void) {
+  if (!lidClosed()) {
+    gPanelOffStrikes = 0;
+    gPanelOffAt = 0;
+    return NO;
+  }
+  if (gActive || gPanelOffStrikes >= 3) return NO;
+  NSNumber *panel = panelOnUnderClosedLid();
+  if (!panel || CGDisplayIsAsleep(CGMainDisplayID())) return NO;
+  double now = CFAbsoluteTimeGetCurrent();
+  gPanelOffStrikes = (gPanelOffAt && now - gPanelOffAt < 15) ? gPanelOffStrikes + 1 : 0;
+  if (gPanelOffStrikes >= 3) {
+    logmsg(@"lid is closed, but the built-in display %@ keeps coming back on; leaving it on until the lid opens", panel);
+    return NO;
+  }
+  savePhysical(currentPhysical());  // records the panel, so it is still known once it is off
+  CGDisplayConfigRef c = NULL;
+  if (SLSBeginDisplayConfiguration(&c) != kCGErrorSuccess || !c) return NO;
+  SLSConfigureDisplayEnabled(c, panel.unsignedIntValue, false);
+  CGError e = SLSCompleteDisplayConfiguration(c, kCGConfigureForSession, 0);
+  logmsg(@"lid is closed beside another display: turned the built-in display %@ off -> %d", panel, e);
+  gPanelOffAt = now;
+  if (e != kCGErrorSuccess) return NO;
+  gPanelLeftOff = YES;
+  return YES;
 }
 
 static void rememberPhysical(void) {
@@ -646,6 +698,7 @@ static void parkLayout(void) {
       CGCancelDisplayConfiguration(c);
     }
   }
+  if (turnPanelOffUnderClosedLid()) sleep(1);
 
   NSArray<NSNumber *> *phys = currentPhysical();
   if (CGBeginDisplayConfiguration(&c) == kCGErrorSuccess && c) {
@@ -1059,6 +1112,9 @@ static int cmdDaemon(NSString *sunshineLog) {
     } else {
       lidOpenTicks = 0;
     }
+    // The other way round: the panel is on under a closed lid. Turning it off
+    // is a display change, which parks the layout again a second later.
+    if (!gReapplyScheduled) turnPanelOffUnderClosedLid();
     if (gActive || !gVirtualID || gReapplyScheduled || CGDisplayIsAsleep(CGMainDisplayID())) return;
     BOOL loose = currentPhysical().count && CGDisplayMirrorsDisplay(gVirtualID) == kCGNullDirectDisplay;
     // What this process believes about the displays can be out of date. Every
