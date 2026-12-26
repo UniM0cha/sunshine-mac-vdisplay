@@ -397,6 +397,7 @@ static PrivacyMode gPrivacy = PrivacyBlack;
 static NSMutableArray<NSNumber *> *gPhysical;
 static NSMutableDictionary<NSNumber *, NSValue *> *gOrigins;
 static BOOL gReapplyScheduled;
+static BOOL gPanelLeftOff;  // parkLayout() left the built-in panel off because the lid is closed
 static dispatch_source_t gVerifyTimer, gWatchTimer;
 static IOPMAssertionID gNoDisplaySleep, gNoSystemSleep;
 static NSString *gSunshineLog;
@@ -434,11 +435,39 @@ static NSArray<NSNumber *> *currentPhysical(void) {
   return a;
 }
 
+static NSArray<NSNumber *> *savedIDs(NSString *key) {
+  NSArray *a = readJSON(physicalPath())[key];
+  return [a isKindOfClass:[NSArray class]] ? a : @[];
+}
+
+// macOS turns the built-in panel off when the lid closes beside another
+// display. That is not a display a session left disabled: turning it on again
+// would undo clamshell mode. The panel's ID is remembered while it is online,
+// because CGDisplayIsBuiltin() need not answer for a display that is off.
+static BOOL offBecauseLidClosed(NSNumber *n) {
+  return lidClosed() && (CGDisplayIsBuiltin(n.unsignedIntValue) || [savedIDs(@"builtin") containsObject:n]);
+}
+
+static void savePhysical(NSArray<NSNumber *> *ids) {
+  NSArray *online = onlineDisplays();
+  NSMutableArray *all = [ids mutableCopy], *builtin = [NSMutableArray array];
+  // Keep a panel the closed lid turned off on record, so it is still known
+  // when the lid opens.
+  for (NSNumber *n in savedIDs(@"physical")) {
+    if (![all containsObject:n] && ![online containsObject:n] && offBecauseLidClosed(n)) [all addObject:n];
+  }
+  for (NSNumber *n in all) {
+    BOOL is = [online containsObject:n] ? CGDisplayIsBuiltin(n.unsignedIntValue) : [savedIDs(@"builtin") containsObject:n];
+    if (is) [builtin addObject:n];
+  }
+  writeJSON(physicalPath(), @{@"physical": all, @"builtin": builtin});
+}
+
 static void rememberPhysical(void) {
   for (NSNumber *n in currentPhysical()) {
     if (![gPhysical containsObject:n]) [gPhysical addObject:n];
   }
-  writeJSON(physicalPath(), @{@"physical": gPhysical});
+  savePhysical(gPhysical);
 }
 
 static BOOL applySettings(int width, int height, int fps, int scale) {
@@ -598,9 +627,14 @@ static void parkLayout(void) {
   if (SLSBeginDisplayConfiguration(&c) == kCGErrorSuccess && c) {
     BOOL any = NO;
     NSArray *online = onlineDisplays();
-    NSArray *saved = readJSON(physicalPath())[@"physical"];
-    for (NSNumber *n in ([saved isKindOfClass:[NSArray class]] ? saved : @[])) {
+    gPanelLeftOff = NO;
+    for (NSNumber *n in savedIDs(@"physical")) {
       if ([online containsObject:n]) continue;
+      if (offBecauseLidClosed(n)) {
+        logmsg(@"lid is closed: leaving the built-in display %@ off", n);
+        gPanelLeftOff = YES;
+        continue;
+      }
       SLSConfigureDisplayEnabled(c, n.unsignedIntValue, true);
       any = YES;
     }
@@ -652,8 +686,9 @@ static void parkLayout(void) {
     if (before) CGDisplayModeRelease(before);
     if (after) CGDisplayModeRelease(after);
   }
-  if (!gActive) writeJSON(physicalPath(), @{@"physical": currentPhysical()});
-  wakeDisplays();
+  if (!gActive) savePhysical(currentPhysical());
+  // Lid closed and no real display: the Mac is about to sleep, let it.
+  if (currentPhysical().count || !lidClosed()) wakeDisplays();
 }
 
 static void endSession(NSString *why) {
@@ -743,6 +778,8 @@ static void startSunshineWatch(int connectTimeout, int grace) {
   dispatch_resume(t);
   gWatchTimer = t;
 }
+
+static BOOL physicalMissing(void);
 
 static void startSession(NSDictionary *req) {
   int width = [req[@"width"] intValue], height = [req[@"height"] intValue], fps = [req[@"fps"] intValue];
@@ -1006,8 +1043,22 @@ static int cmdDaemon(NSString *sunshineLog) {
   // display (where the pointer and windows could wander), park it again.
   dispatch_source_t idle = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
   dispatch_source_set_timer(idle, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 5);
-  __block int tick = 0;
+  __block int tick = 0, lidOpenTicks = 0;
   dispatch_source_set_event_handler(idle, ^{
+    // macOS turns the built-in panel on by itself when the lid opens. If a
+    // session had disabled it before the lid closed, it may not; do it then.
+    if (gPanelLeftOff && !gActive && !gReapplyScheduled && !lidClosed() && !CGDisplayIsAsleep(CGMainDisplayID())) {
+      if (!physicalMissing()) {
+        gPanelLeftOff = NO;
+        lidOpenTicks = 0;
+      } else if (++lidOpenTicks >= 2) {
+        lidOpenTicks = 0;
+        logmsg(@"lid is open but the built-in display is still off; turning it on");
+        parkLayout();
+      }
+    } else {
+      lidOpenTicks = 0;
+    }
     if (gActive || !gVirtualID || gReapplyScheduled || CGDisplayIsAsleep(CGMainDisplayID())) return;
     BOOL loose = currentPhysical().count && CGDisplayMirrorsDisplay(gVirtualID) == kCGNullDirectDisplay;
     // What this process believes about the displays can be out of date. Every
@@ -1188,11 +1239,9 @@ static int cmdList(void) {
 }
 
 static BOOL physicalMissing(void) {
-  NSArray *saved = readJSON(physicalPath())[@"physical"];
-  if (![saved isKindOfClass:[NSArray class]]) return NO;
   NSArray *online = onlineDisplays();
-  for (NSNumber *n in saved) {
-    if (![online containsObject:n]) return YES;
+  for (NSNumber *n in savedIDs(@"physical")) {
+    if (![online containsObject:n] && !offBecauseLidClosed(n)) return YES;
   }
   return NO;
 }
